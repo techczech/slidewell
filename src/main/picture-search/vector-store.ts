@@ -9,6 +9,7 @@
  *   vectors(id TEXT PRIMARY KEY, kind, presentation_id, slide_order, well_id, path,
  *           file_size, file_mtime_ms, embedded_at, vector BLOB)
  *   failures(id TEXT PRIMARY KEY, path, file_size, file_mtime_ms, error, failed_at)
+ *   vector_changes(seq, old_rowid, new_rowid, new_id)  bounded history for the Related worker
  * `vector` is `dim` float32 values, little-endian, L2-normalised: cosine similarity = dot product.
  * ids: `slide:<presentation_id>#<slide_order>` for archive slide renders, `well:<id>` for well images,
  * `triage:<hash>` for screenshots in triage (kind 'triage', keyed by the triage content hash; written
@@ -16,7 +17,9 @@
  */
 import { DatabaseSync } from 'node:sqlite'
 import { mkdirSync, realpathSync } from 'node:fs'
+import { endianness } from 'node:os'
 import { dirname, sep } from 'node:path'
+import { VECTOR_CHANGES_SCHEMA } from './vector-changes'
 
 export const STORE_FILE = 'picture-search.db'
 export const SCHEMA_VERSION = '1'
@@ -57,6 +60,7 @@ export type Fingerprint = { path: string; size: number; mtimeMs: number }
 export const SLIDE_ROOT_KEY = 'slide_archive_root'
 
 export type StoredVector = { id: string; kind: ItemKind; vector: Float32Array }
+export type OrderedVector = StoredVector & { rowId: bigint }
 
 export function slideId(presentationId: string, slideOrder: number): string {
   return `slide:${presentationId}#${slideOrder}`
@@ -74,7 +78,13 @@ function toBlob(v: Float32Array): Uint8Array {
   for (let i = 0; i < v.length; i++) dv.setFloat32(i * 4, v[i], true)
   return out
 }
+const nativeLittleEndian = endianness() === 'LE'
+
 function fromBlob(b: Uint8Array): Float32Array {
+  // node:sqlite returns an owned byte array. On little-endian hosts it already holds the floats.
+  if (nativeLittleEndian && b.byteOffset % 4 === 0 && b.byteLength % 4 === 0) {
+    return new Float32Array(b.buffer, b.byteOffset, b.byteLength / 4)
+  }
   const dv = new DataView(b.buffer, b.byteOffset, b.byteLength)
   const out = new Float32Array(b.byteLength / 4)
   for (let i = 0; i < out.length; i++) out[i] = dv.getFloat32(i * 4, true)
@@ -82,6 +92,7 @@ function fromBlob(b: Uint8Array): Float32Array {
 }
 
 type VectorRow = { id: string; kind: ItemKind; vector: Uint8Array }
+type OrderedVectorRow = VectorRow & { rowId: bigint }
 const SELECT_VECTORS = 'SELECT id, kind, vector FROM vectors'
 
 function decodeVector(row: VectorRow): StoredVector {
@@ -94,10 +105,24 @@ export function readStoredVector(db: DatabaseSync, id: string): StoredVector | n
 }
 
 /** Stream searchable rows in the same order as the engine's full table scan, including score ties. */
-export function* readStoredVectors(db: DatabaseSync, kinds: readonly ItemKind[]): Iterable<StoredVector> {
+export function* readStoredVectors(db: DatabaseSync, kinds: readonly ItemKind[]): Iterable<OrderedVector> {
   const placeholders = kinds.map(() => '?').join(', ')
-  const rows = db.prepare(SELECT_VECTORS + ` NOT INDEXED WHERE kind IN (${placeholders}) ORDER BY rowid`).iterate(...kinds)
-  for (const row of rows as Iterable<VectorRow>) yield decodeVector(row)
+  const query = db.prepare(`SELECT rowid AS rowId, id, kind, vector FROM vectors NOT INDEXED
+    WHERE kind IN (${placeholders}) ORDER BY rowid`)
+  query.setReadBigInts(true)
+  for (const row of query.iterate(...kinds) as Iterable<OrderedVectorRow>) {
+    yield { ...decodeVector(row), rowId: row.rowId }
+  }
+}
+
+/** Reuse one rowid lookup while refreshing the worker snapshot. */
+export function storedVectorAtRowId(db: DatabaseSync, kinds: readonly ItemKind[]) {
+  const placeholders = kinds.map(() => '?').join(', ')
+  const query = db.prepare(SELECT_VECTORS + ` WHERE rowid = ? AND kind IN (${placeholders})`)
+  return (rowId: bigint): OrderedVector | undefined => {
+    const row = query.get(rowId, ...kinds) as VectorRow | undefined
+    if (row) return { ...decodeVector(row), rowId }
+  }
 }
 
 export class VectorStore {
@@ -110,7 +135,7 @@ export class VectorStore {
     mkdirSync(dirname(file), { recursive: true })
     this.db = new DatabaseSync(file)
     this.db.exec('PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA busy_timeout=4000;')
-    this.db.exec(`
+    this.tx(() => this.db.exec(`
       CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS vectors (
         id TEXT PRIMARY KEY,
@@ -133,7 +158,8 @@ export class VectorStore {
         error TEXT NOT NULL,
         failed_at TEXT NOT NULL
       );
-    `)
+      ${VECTOR_CHANGES_SCHEMA}
+    `))
     const put = this.db.prepare('INSERT INTO meta (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value')
     for (const [k, v] of Object.entries({ schema_version: SCHEMA_VERSION, ...meta })) put.run(k, v)
   }

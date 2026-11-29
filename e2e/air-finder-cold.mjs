@@ -168,8 +168,9 @@ async function run(round, checkStale) {
     const words = await local(wordsPath)
     assertItems(words, [SHOWN_SLIDE, OTHER_SLIDE, wellId])
     const seed = words.body.items[0].ref
+    const relatedPath = `/api/related/${seed}`
     await markMain(app)
-    const related = local(`/api/related/${seed}`)
+    const related = local(relatedPath)
     await delay(25)
     const [result, concurrentWords, concurrentStatus] = await Promise.all([related, local(wordsPath), local('/api/library')])
     const { maxGap, rankStart, rankEnd } = await readMain(app)
@@ -191,20 +192,25 @@ async function run(round, checkStale) {
         const writer = new DatabaseSync(storePath)
         try {
           writer.prepare('UPDATE vectors SET vector = ? WHERE id = ?').run(vector(0.95), otherSecondSlide)
+          assertItems(await local(relatedPath), [otherSecondSlide, wellId, OTHER_SLIDE])
+          writer.prepare('DELETE FROM vectors WHERE id = ?').run(otherSecondSlide)
+          assertItems(await local(relatedPath), [wellId, OTHER_SLIDE])
+          writer.prepare("INSERT INTO vectors VALUES (?, 'slide', NULL, NULL, NULL, '', 0, 0, '', ?)")
+            .run(otherSecondSlide, vector(0.95))
+          assertItems(await local(relatedPath), [otherSecondSlide, wellId, OTHER_SLIDE])
         } finally {
           writer.close()
         }
-        assertItems(await local(`/api/related/${seed}`), [otherSecondSlide, wellId, OTHER_SLIDE])
       }
       const wellRef = result.body.items[0].ref
       fixture.relabel(SHOWN_WELL, 'emptied')
       assert.equal((await local(`/api/related/${wellRef}`)).status, 404)
       assert.equal((await local(`/api/preview/${wellRef}`)).status, 404)
       assert.equal((await local(`/api/download/${wellRef}`)).status, 404)
-      assertItems(await local(`/api/related/${seed}`), rankStart === null ? expected.slice(1) : [otherSecondSlide, OTHER_SLIDE])
+      assertItems(await local(relatedPath), rankStart === null ? expected.slice(1) : [otherSecondSlide, OTHER_SLIDE])
       const render = join(scope.archiveRoot, 'extracted', 'fixture-deck-1', 'renders', 'slide_0001.webp')
       writeFileSync(render, fixture.bytes)
-      assert.equal((await local(`/api/related/${seed}`)).status, 404)
+      assert.equal((await local(relatedPath)).status, 404)
     }
     return timing
   } finally {
@@ -216,7 +222,8 @@ async function run(round, checkStale) {
 console.log(`Cold finder scratch: ${root}; 42308 vectors of ${MODEL_DIM} dimensions`)
 seedVectors()
 const samples = []
-for (let round = 1; round <= 3; round++) samples.push(await run(round, round === 3))
+const rounds = process.argv.includes('--once') ? 1 : 3
+for (let round = 1; round <= rounds; round++) samples.push(await run(round, round === rounds))
 assert(samples.every(({ maxGapMs }) => maxGapMs < 120), 'Cold Related blocked the Electron main loop for at least 120 ms')
 assert(samples.every(({ wordsDuringRank, statusDuringRank }) => wordsDuringRank && statusDuringRank),
   'Words and library status must complete while cold Related ranking is in flight')
