@@ -13,6 +13,23 @@ import offlineDb from './finder-offline-db.js?raw'
 import previewCatalogue from './finder-preview-catalogue.js?raw'
 import renditionDownload from './finder-rendition-download.js?raw'
 import pinnedPacks from './finder-pinned-packs.js?raw'
+import localWords from './finder-local-words.js?raw'
+import offlineShell from './finder-offline-shell.js?raw'
+
+const JAVASCRIPT = 'text/javascript; charset=utf-8'
+const assets: Record<string, [string, string]> = {
+  '/': [page, 'text/html; charset=utf-8'],
+  '/finder.js': [script, JAVASCRIPT],
+  '/finder.css': [style, 'text/css; charset=utf-8'],
+  '/finder-offline-db.js': [offlineDb, JAVASCRIPT],
+  '/finder-preview-catalogue.js': [previewCatalogue, JAVASCRIPT],
+  '/finder-rendition-download.js': [renditionDownload, JAVASCRIPT],
+  '/finder-pinned-packs.js': [pinnedPacks, JAVASCRIPT],
+  '/finder-local-words.js': [localWords, JAVASCRIPT]
+}
+const shellVersion = createHash('sha256').update(JSON.stringify(assets)).update(offlineShell).digest('hex')
+const shellWorker = `const CACHE_NAME = "slidewell-finder-shell-${shellVersion}";\n` +
+  `const ASSETS = ${JSON.stringify(Object.keys(assets))};\n${offlineShell}`
 
 const PREVIEW_WIDTH = 480
 const PREVIEW_TTL_MS = 2 * 60_000
@@ -177,13 +194,11 @@ export function finderServer(opts: {
       return json(res, 400, { error: 'Invalid request' })
     }
     const url = new URL(req.url, origin)
-    if (url.pathname === '/') return reply(res, 200, page, 'text/html; charset=utf-8')
-    if (url.pathname === '/finder.js') return reply(res, 200, script, 'text/javascript; charset=utf-8')
-    if (url.pathname === '/finder-offline-db.js') return reply(res, 200, offlineDb, 'text/javascript; charset=utf-8')
-    if (url.pathname === '/finder-preview-catalogue.js') return reply(res, 200, previewCatalogue, 'text/javascript; charset=utf-8')
-    if (url.pathname === '/finder-rendition-download.js') return reply(res, 200, renditionDownload, 'text/javascript; charset=utf-8')
-    if (url.pathname === '/finder-pinned-packs.js') return reply(res, 200, pinnedPacks, 'text/javascript; charset=utf-8')
-    if (url.pathname === '/finder.css') return reply(res, 200, style, 'text/css; charset=utf-8')
+    if (url.pathname === '/finder-offline-shell.js') return reply(res, 200, shellWorker, JAVASCRIPT)
+    if (Object.hasOwn(assets, url.pathname)) {
+      const [body, type] = assets[url.pathname]
+      return reply(res, 200, body, type)
+    }
 
     const reserved = url.pathname === '/api/search' ? searchSlot
       : url.pathname === '/api/library' && !url.search ? librarySlot : null
