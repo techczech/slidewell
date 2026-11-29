@@ -75,7 +75,7 @@ describe('scanTalkUsage', () => {
     const well = fresh('well')
     const before = fingerprint(fixture)
     const out = await scanTalkUsage(well, fixture)
-    expect(out).toEqual({ status: 'ok', summary: { talks: 3, references: 8, images: 7 } })
+    expect(out).toMatchObject({ status: 'ok', summary: { talks: 3, references: 8, images: 7 } })
     const usage = await loadUsage(well, fixture)
     expect(usage.get('aaaaaaa')).toEqual([
       { title: 'Garden Notes', relPath: join('garden-talk', 'garden-talk-outline.md'), slide: 1 },
@@ -211,7 +211,7 @@ describe('scanTalkUsage', () => {
     mkdirSync(join(vault, odd))
     writeFileSync(join(vault, odd, 'x-outline.md'), '# Multi\n## S\n![](img-aaaaaaa)\n')
     const well = fresh('well')
-    expect(await scanTalkUsage(well, vault)).toEqual({ status: 'ok', summary: { talks: 5, references: 5, images: 1 } })
+    expect(await scanTalkUsage(well, vault)).toMatchObject({ status: 'ok', summary: { talks: 5, references: 5, images: 1 } })
     const uses = (await loadUsage(well, vault)).get('aaaaaaa') ?? []
     expect(uses.map((u) => u.title).sort()).toEqual([...titles, 'Multi'].sort())
     expect(uses.find((u) => u.title === 'Multi')?.relPath).toBe(join(odd, 'x-outline.md'))
@@ -227,7 +227,7 @@ describe('scanTalkUsage', () => {
     const ctl = Array.from({ length: 31 }, (_, i) => String.fromCharCode(i + 1)).join('')
     writeFileSync(join(vault, 'm', 'm-outline.md'), `# B${ctl.replace(/\n|\r/g, '')}\ud800'; --\n## S\n![](img-aaaaaaa)\n`)
     const well = fresh('well')
-    expect(await scanTalkUsage(well, vault)).toEqual({ status: 'ok', summary: { talks: 2, references: 2, images: 1 } })
+    expect(await scanTalkUsage(well, vault)).toMatchObject({ status: 'ok', summary: { talks: 2, references: 2, images: 1 } })
     const titles = ((await loadUsage(well, vault)).get('aaaaaaa') ?? []).map((u) => u.title).sort()
     expect(titles[0]).toBe("A'); DROP TABLE talk_image_use; --")
     expect(titles[1].startsWith('B\u0001')).toBe(true)

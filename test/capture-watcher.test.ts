@@ -1,0 +1,239 @@
+import { EventEmitter } from 'node:events'
+import { mkdirSync, mkdtempSync, renameSync, rmSync, utimesSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import type { AppHandle } from '../src/main/app-handle'
+import { scanTriageSource } from '../src/main/triage'
+import type { CaptureFolderStatus, TriageItem } from '../src/preload'
+
+const { watch, ocrImage } = vi.hoisted(() => ({ watch: vi.fn(), ocrImage: vi.fn(async () => '') }))
+const app = new EventEmitter()
+const handlers = new Map<string, Parameters<AppHandle>[1]>()
+vi.mock('electron', () => ({
+  app,
+  ipcMain: { handle: (channel: string, handler: Parameters<AppHandle>[1]) => handlers.set(channel, handler) },
+  clipboard: {},
+  dialog: {}
+}))
+vi.mock('node:fs', async (load) => ({ ...(await load<typeof import('node:fs')>()), watch }))
+vi.mock('../src/main/backlog-ipc', () => ({ registerBacklogIpc: () => undefined }))
+vi.mock('../src/main/cleanshot-folder', () => ({ cleanShotNameTemplate: async () => null, cleanShotFolder: async () => null }))
+vi.mock('../src/main/online-only', async (load) => ({
+  ...(await load<typeof import('../src/main/online-only')>()),
+  captureDownloadRoot: async (path: string) => path
+}))
+vi.mock('../src/main/well', () => ({ ocrImage }))
+vi.mock('../src/main/triage', async (load) => {
+  const actual = await load<typeof import('../src/main/triage')>()
+  return { ...actual, scanTriageSource: vi.fn(actual.scanTriageSource) }
+})
+
+const { createCaptureSources } = await import('../src/main/capture-sources-ipc')
+
+type InstallDeps = Parameters<ReturnType<typeof createCaptureSources>['install']>[0]
+type NativeListener = (event: string, name: string) => void
+const scan = vi.mocked(scanTriageSource)
+const send = vi.fn()
+const window = {
+  webContents: { send },
+  isVisible: vi.fn(() => true),
+  isDestroyed: () => false,
+  isMinimized: () => false
+} as unknown as NonNullable<ReturnType<InstallDeps['getMainWindow']>>
+const event = { sender: window.webContents } as Electron.IpcMainInvokeEvent
+const image = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==', 'base64')
+const screenshot = 'CleanShot 2026-10-08 at 0801 from Google Chrome with Example.png'
+
+let scratch: string
+let source: string
+let healthy: string
+
+function newHandle(emit: NativeListener) {
+  return Object.assign(new EventEmitter(), { close: vi.fn(), emitChange: emit })
+}
+const handles = new Map<string, ReturnType<typeof newHandle>[]>()
+const latest = (path: string) => handles.get(path)!.at(-1)!
+
+function install(namedOnly = false, withHealthy = false) {
+  const config = {
+    captureSources: [{ path: source, namedOnly }, ...(withHealthy ? [{ path: healthy, namedOnly: false }] : [])]
+  }
+  createCaptureSources({ readConfig: () => config, screenshotRootResolved: () => null }).install({
+    appHandle: (channel, handler) => void handlers.set(channel, handler),
+    getMainWindow: () => window,
+    fromMainWindow: (sender) => sender === event.sender,
+    fromAppWindow: () => true,
+    archiveRoot: () => join(scratch, 'archive'),
+    wellRootResolved: () => join(scratch, 'well'),
+    writeConfig: async () => ({ ok: true }),
+    broadcast: send,
+    swThumb: () => null,
+    pictureSearch: null,
+    review: { filesChanged: vi.fn() } as unknown as InstallDeps['review'],
+    retrainer: { noteAnswer: vi.fn() }
+  })
+}
+
+function writeCapture(filename: string, bytes = image) {
+  const path = join(source, filename)
+  writeFileSync(path, bytes)
+  const now = new Date()
+  utimesSync(path, now, now)
+}
+
+async function rows() {
+  const { items }: { items: TriageItem[] } = await handlers.get('triage:list')!(event, '', 'all')
+  return items.map(({ source, filename }) => [source, filename]).sort((a, b) => a[1].localeCompare(b[1]))
+}
+
+async function finishScan(count: number) {
+  await vi.waitFor(() => expect(scan).toHaveBeenCalledTimes(count), { interval: 1, timeout: 250 })
+  const result = await scan.mock.results[count - 1].value
+  await vi.advanceTimersByTimeAsync(0)
+  return result
+}
+
+function folderStatus() {
+  return (handlers.get('settings:capture-source-status')!(event) as CaptureFolderStatus[]).find((s) => s.path === source)?.exists
+}
+
+describe('capture sources through the watcher, scanner and Triage IPC', () => {
+  beforeEach(() => {
+    vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] })
+    vi.setSystemTime(new Date('2026-11-29T09:00:00Z'))
+    scratch = mkdtempSync(join(tmpdir(), 'capture-watcher-'))
+    source = join(scratch, 'source')
+    healthy = join(scratch, 'healthy')
+    mkdirSync(source)
+    mkdirSync(healthy)
+    mkdirSync(join(scratch, 'well'))
+    scan.mockClear()
+    send.mockClear()
+    ocrImage.mockClear()
+    handles.clear()
+    handlers.clear()
+    vi.mocked(window.isVisible).mockReturnValue(true)
+    watch.mockImplementation((path: string, _options, listener: NativeListener) => {
+      const handle = newHandle(listener)
+      handles.set(path, [...(handles.get(path) ?? []), handle])
+      return handle
+    })
+  })
+
+  afterEach(() => {
+    app.emit('will-quit')
+    app.removeAllListeners()
+    vi.useRealTimers()
+    rmSync(scratch, { recursive: true, force: true })
+  })
+
+  it('indexes an accepted event at the debounce without a focus or periodic scan', async () => {
+    install(true)
+    expect(watch).toHaveBeenCalledWith(source, { recursive: false, persistent: false }, expect.any(Function))
+    writeCapture(screenshot)
+    writeCapture('ordinary.png')
+    latest(source).emitChange('rename', screenshot)
+    await vi.advanceTimersByTimeAsync(1499)
+    expect(scan).not.toHaveBeenCalled()
+    expect(await rows()).toEqual([])
+
+    await vi.advanceTimersByTimeAsync(1)
+    expect(await finishScan(1)).toMatchObject({ indexed: 1, total: 1 })
+    expect(scan.mock.calls[0][4]).toMatchObject({ namedOnly: true, onlyChanged: false, downloadRoot: source })
+    expect(await rows()).toEqual([[source, screenshot]])
+    expect(send.mock.calls.filter(([channel]) => channel === 'triage:changed')).toEqual([['triage:changed']])
+  })
+
+  it('recovers a silent screenshot after it settles and skips a subsequent unchanged listing', async () => {
+    install(true)
+    await vi.advanceTimersByTimeAsync(59_001)
+    writeCapture(screenshot, image.subarray(0, 25))
+    writeCapture('ordinary.png')
+    await vi.advanceTimersByTimeAsync(999)
+    expect(await finishScan(1)).toMatchObject({ indexed: 0, total: 0 })
+    expect(scan.mock.calls[0][4]).toMatchObject({ namedOnly: true, onlyChanged: true, downloadRoot: null })
+    expect(await rows()).toEqual([])
+    expect(ocrImage).not.toHaveBeenCalled()
+
+    writeCapture(screenshot)
+    send.mockClear()
+    await vi.advanceTimersByTimeAsync(60_000)
+    expect(await finishScan(2)).toMatchObject({ indexed: 1, total: 1 })
+    expect(await rows()).toEqual([[source, screenshot]])
+    expect(send.mock.calls.filter(([channel]) => channel === 'triage:changed')).toEqual([['triage:changed']])
+
+    send.mockClear()
+    await vi.advanceTimersByTimeAsync(60_000)
+    expect(await finishScan(3)).toMatchObject({ skipped: true })
+    expect(send).not.toHaveBeenCalled()
+    expect(ocrImage).toHaveBeenCalledOnce()
+  })
+
+  it.each(['watch error', 'same-path replacement'])('reattaches after a %s while the source stays readable', async (cause) => {
+    vi.mocked(window.isVisible).mockReturnValue(false)
+    install(false, true)
+    const original = latest(source)
+    const unchanged = latest(healthy)
+    if (cause === 'watch error') {
+      original.emit('error', new Error('invented watcher failure'))
+    } else {
+      renameSync(source, join(scratch, 'previous-source'))
+      mkdirSync(source)
+    }
+    await vi.advanceTimersByTimeAsync(61_000)
+    expect(folderStatus()).toBe(true)
+    expect(send).not.toHaveBeenCalledWith('capture-sources:changed', expect.anything())
+    expect(scan).not.toHaveBeenCalled()
+    expect(original.close).toHaveBeenCalledOnce()
+    expect(handles.get(source)).toHaveLength(2)
+    expect(handles.get(healthy)).toEqual([unchanged])
+    expect(unchanged.close).not.toHaveBeenCalled()
+
+    writeCapture('resumed.png')
+    latest(source).emitChange('rename', 'resumed.png')
+    await vi.advanceTimersByTimeAsync(1500)
+    expect(await finishScan(1)).toMatchObject({ indexed: 1 })
+    expect(await rows()).toEqual([[source, 'resumed.png']])
+    expect(send).toHaveBeenCalledWith('triage:changed')
+  })
+
+  it('retains existing rows when a folder disappears, recovers pre-watch files on focus and uses the new callback', async () => {
+    install()
+    writeCapture('retained.png')
+    latest(source).emitChange('rename', 'retained.png')
+    await vi.advanceTimersByTimeAsync(1500)
+    await finishScan(1)
+
+    vi.mocked(window.isVisible).mockReturnValue(false)
+    const original = latest(source)
+    const moved = join(scratch, 'moved-source')
+    renameSync(source, moved)
+    await vi.advanceTimersByTimeAsync(58_500)
+    expect(folderStatus()).toBe(false)
+    expect(send).toHaveBeenCalledWith('capture-sources:changed', [expect.objectContaining({ path: source, exists: false })])
+    expect(original.close).toHaveBeenCalledOnce()
+    expect(scan).toHaveBeenCalledOnce()
+    expect(await rows()).toEqual([[source, 'retained.png']])
+
+    renameSync(moved, source)
+    writeCapture('before-watch.png')
+    await vi.advanceTimersByTimeAsync(60_000)
+    expect(folderStatus()).toBe(true)
+    expect(send).toHaveBeenCalledWith('capture-sources:changed', [expect.objectContaining({ path: source, exists: true })])
+    expect(handles.get(source)).toHaveLength(2)
+    expect(scan).toHaveBeenCalledOnce()
+    expect(await rows()).toEqual([[source, 'retained.png']])
+
+    vi.mocked(window.isVisible).mockReturnValue(true)
+    app.emit('browser-window-focus', {}, window)
+    expect(await finishScan(2)).toMatchObject({ indexed: 1, total: 2 })
+    expect(await rows()).toEqual([[source, 'before-watch.png'], [source, 'retained.png']])
+
+    writeCapture('new-event.png')
+    latest(source).emitChange('rename', 'new-event.png')
+    await vi.advanceTimersByTimeAsync(1500)
+    expect(await finishScan(3)).toMatchObject({ indexed: 1, total: 3 })
+    expect(await rows()).toEqual([[source, 'before-watch.png'], [source, 'new-event.png'], [source, 'retained.png']])
+  })
+})

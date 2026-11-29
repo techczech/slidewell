@@ -20,8 +20,6 @@ import { MAIN_COMMANDS, registry, type CommandContext } from '../shared/commands
 import { setOwnerNames } from './deckmeta'
 import { resolveOwnerNames } from './owners'
 import { ensureWell, drainInbox, INBOX_SETTLE_MS, scanVault, findFfmpeg } from './well'
-import { createSourceWatcher } from './source-watcher'
-import { isVaultChangeRelevant } from './talk-usage'
 import { createTalkUsageService } from './talk-usage-service'
 import { detectPython, findRenderTools } from './ingest'
 import { testR2, type R2Settings, type R2Creds } from './r2'
@@ -421,6 +419,18 @@ else
   })
 
 app.whenReady().then(async () => {
+  const stopUsageRecovery = talkUsage.startRecovery((check) => {
+    const onFocus = (_event: Electron.Event, window: BrowserWindow) => {
+      if (window === mainWindow && !window.isDestroyed()) check()
+    }
+    app.on('browser-window-focus', onFocus)
+    return () => { app.removeListener('browser-window-focus', onFocus) }
+  })
+  app.once('will-quit', () => {
+    stopUsageRecovery()
+    talkUsage.close()
+  })
+
   if (!singleInstance) return
   const hadConfiguration = hadUpdateConfiguration(app.getPath('userData'))
   let updates: ReturnType<typeof installUpdateNotices> | undefined
@@ -1006,12 +1016,6 @@ const talkUsage = createTalkUsageService({
   wellRoot: wellRootResolved,
   vaultRoot: detectVaultRoot,
   mayStart: () => !restartWork.locked(),
-  // only talk outlines, folders and pool images appearing or going; wait at most 30 s however busy the vault is
-  watch: (vault, onChange) => {
-    const w = createSourceWatcher(() => onChange(), 4000, 30000)
-    w.setSources([{ path: vault, recursive: true, accept: isVaultChangeRelevant }])
-    return w
-  },
   notify: (r) => {
     for (const w of BrowserWindow.getAllWindows()) if (!w.isDestroyed()) w.webContents.send('talks:usage-changed', r)
   },

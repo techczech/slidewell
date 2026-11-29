@@ -8,12 +8,14 @@ import { watch, existsSync, type FSWatcher } from 'node:fs'
 export type WatchedSource = {
   path: string
   recursive: boolean
+  /** Directory identity from the caller's availability check, when replacement must reattach. */
+  identity?: string
   /** Only events whose path relative to the source passes this count (default: all non-dot names). `event` is fs.watch's 'rename' (add or remove) or 'change'. */
   accept?: (relName: string, event: string) => boolean
 }
 
 export function createSourceWatcher(onChange: (path: string) => void, debounceMs = 1500, maxWaitMs = Infinity): { setSources: (sources: WatchedSource[]) => void; close: () => void } {
-  const watchers = new Map<string, { w: FSWatcher; recursive: boolean }>()
+  const watchers = new Map<string, Pick<WatchedSource, 'recursive' | 'identity'> & { w: FSWatcher }>()
   const timers = new Map<string, ReturnType<typeof setTimeout>>()
 
   const firstAt = new Map<string, number>()
@@ -33,8 +35,9 @@ export function createSourceWatcher(onChange: (path: string) => void, debounceMs
     )
   }
   const drop = (path: string): void => {
-    watchers.get(path)?.w.close()
+    const current = watchers.get(path)
     watchers.delete(path)
+    current?.w.close()
     clearTimeout(timers.get(path))
     timers.delete(path)
     firstAt.delete(path)
@@ -42,20 +45,22 @@ export function createSourceWatcher(onChange: (path: string) => void, debounceMs
 
   return {
     setSources(sources) {
-      const want = new Map(sources.map((s) => [s.path, s.recursive]))
-      const accepts = new Map(sources.map((s) => [s.path, s.accept]))
-      for (const [p, cur] of [...watchers]) if (!want.has(p) || want.get(p) !== cur.recursive) drop(p)
-      for (const [p, recursive] of want) {
+      const want = new Map(sources.map((s) => [s.path, s]))
+      for (const [path, current] of watchers) {
+        const next = want.get(path)
+        if (!next || current.recursive !== next.recursive || current.identity !== next.identity) drop(path)
+      }
+      for (const { path: p, recursive, accept, identity } of want.values()) {
         if (watchers.has(p) || !existsSync(p)) continue
         try {
           const w = watch(p, { recursive, persistent: false }, (ev, name) => {
-            const accept = accepts.get(p)
+            if (watchers.get(p)?.w !== w) return
             if (accept) { if (!name || !accept(String(name), String(ev))) return }
             else if (name && String(name).startsWith('.')) return
             fire(p)
           })
-          w.on('error', () => drop(p))
-          watchers.set(p, { w, recursive })
+          w.on('error', () => { if (watchers.get(p)?.w === w) drop(p) })
+          watchers.set(p, { w, recursive, identity })
         } catch {
           /* unwatchable folder: manual scan still works */
         }

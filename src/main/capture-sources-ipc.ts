@@ -27,14 +27,19 @@ export type CaptureSource = { path: string; namedOnly: boolean }
 export type CaptureSourceHistory = Record<string, string[]>
 type ConfiguredSource = CaptureSource & { primary: boolean }
 
-export function captureFolderReadable(path: string): boolean {
+function captureFolderIdentity(path: string): string | null {
   try {
-    if (!statSync(path).isDirectory()) return false
+    const stat = statSync(path, { bigint: true })
+    if (!stat.isDirectory()) return null
     accessSync(path, constants.R_OK | constants.X_OK)
-    return true
+    return `${stat.dev}:${stat.ino}`
   } catch {
-    return false
+    return null
   }
+}
+
+export function captureFolderReadable(path: string): boolean {
+  return captureFolderIdentity(path) !== null
 }
 
 const CAPTURE_RESCAN_MS = 60_000
@@ -44,7 +49,7 @@ const CAPTURE_RESCAN_BACKOFF_MS = 10 * 60_000
 
 interface ScheduledSource {
   source: ConfiguredSource
-  exists: boolean
+  identity: string | null
   listing: ScanListing
   timer?: ReturnType<typeof setTimeout>
   lastScanAt?: number
@@ -392,7 +397,7 @@ export function createCaptureSources({ readConfig, screenshotRootResolved }: Sou
     function rescan(entry: ScheduledSource, timer = false): void {
       const s = entry.source
       const canScan = () => !timer || mainWindowVisible()
-      if (!canScan() || restartWork.locked() || pending.has(s.path) || !entry.exists) return
+      if (!canScan() || restartWork.locked() || pending.has(s.path) || entry.identity === null) return
       const now = Date.now()
       if (now - (entry.lastScanAt ?? -Infinity) < CAPTURE_RESCAN_GAP_MS) return
       if (now - (entry.failedAt ?? -Infinity) < CAPTURE_RESCAN_BACKOFF_MS) return
@@ -407,19 +412,19 @@ export function createCaptureSources({ readConfig, screenshotRootResolved }: Sou
       for (const entry of scheduled.values()) rescan(entry)
     }
     function checkFolder(entry: ScheduledSource): void {
-      const exists = captureFolderReadable(entry.source.path)
-      if (entry.exists === exists) return
-      entry.exists = exists
+      const identity = captureFolderIdentity(entry.source.path)
+      if (entry.identity === identity) return
+      entry.identity = identity
       entry.listing = {}
       entry.failedAt = undefined
     }
-    function publishFolders(refresh = false): void {
-      const next = configuredOrder.map((path) => {
-        const { source, exists } = scheduled.get(path)!
-        return { ...source, exists }
-      })
+    function publishFolders(): void {
+      const entries = configuredOrder.map((path) => scheduled.get(path)!)
+      const next = entries.map(({ source, identity }) => ({ ...source, exists: identity !== null }))
       const changed = JSON.stringify(next) !== JSON.stringify(folderStatus)
-      if (refresh || changed) watcher.setSources(next.filter((s) => s.exists).map((s) => ({ path: s.path, recursive: !s.namedOnly })))
+      // Status can stay the same across a watch error or a replacement at the same path.
+      watcher.setSources(entries.flatMap(({ source, identity }) => identity === null
+        ? [] : [{ path: source.path, recursive: !source.namedOnly, identity }]))
       const initial = !folderStatus
       folderStatus = next
       if (!initial && changed) broadcast('capture-sources:changed', next)
@@ -444,13 +449,13 @@ export function createCaptureSources({ readConfig, screenshotRootResolved }: Sou
       let delay = CAPTURE_RESCAN_MS
       for (const source of wanted.values()) {
         if (!scheduled.has(source.path)) {
-          const entry: ScheduledSource = { source, listing: {}, exists: captureFolderReadable(source.path) }
+          const entry: ScheduledSource = { source, listing: {}, identity: captureFolderIdentity(source.path) }
           scheduled.set(source.path, entry)
           scheduleRescan(entry, delay)
         } else checkFolder(scheduled.get(source.path)!)
         delay += CAPTURE_RESCAN_STAGGER_MS
       }
-      publishFolders(true)
+      publishFolders()
     }
     refreshWatchers()
     app.on('browser-window-focus', rescanOnFocus)
