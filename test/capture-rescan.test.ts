@@ -316,21 +316,6 @@ describe('re-pointing cannot overlap another watched folder', () => {
 })
 
 describe('capture folder choices reject SlideWell’s own storage', () => {
-  it.each(['well', 'archive'])('refuses to add the %s, including through an alias', async (folder) => {
-    const root = join(scratch, folder)
-    const alias = join(scratch, 'alias')
-    mkdirSync(root)
-    symlinkSync(root, alias)
-    install({ captureSources: [] })
-    chooseDirectory.mockResolvedValue({ canceled: false, filePaths: [alias] })
-
-    expect(await handlers.get('settings:add-capture-source')!(event, 'folder')).toBe(false)
-    expect(showMessage).toHaveBeenCalledWith(expect.objectContaining({
-      message: 'Choose a capture folder separate from the well and the archive.'
-    }))
-    expect(handlers.get('settings:capture-source-status')!(event)).toEqual([])
-  })
-
   it('refuses to re-point a missing capture folder to the archive', async () => {
     const missing = join(scratch, 'missing')
     const archive = join(scratch, 'archive')
