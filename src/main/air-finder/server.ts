@@ -9,6 +9,8 @@ import { readRendition, verifyRendition, type Rendition } from './rendition'
 import page from './finder.html?raw'
 import script from './finder.js?raw'
 import style from './finder.css?raw'
+import offlineDb from './finder-offline-db.js?raw'
+import previewCatalogue from './finder-preview-catalogue.js?raw'
 
 const PREVIEW_WIDTH = 480
 const PREVIEW_TTL_MS = 2 * 60_000
@@ -29,7 +31,7 @@ function reply(res: ServerResponse, status: number, body: string | Buffer, type:
     'Content-Type': type,
     'Content-Length': Buffer.byteLength(body),
     'Cache-Control': 'no-store',
-    'Content-Security-Policy': "default-src 'none'; style-src 'self'; script-src 'self'; img-src 'self'; connect-src 'self'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'",
+    'Content-Security-Policy': "default-src 'none'; style-src 'self'; script-src 'self'; img-src 'self' blob:; connect-src 'self'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'",
     'X-Content-Type-Options': 'nosniff',
     'Referrer-Policy': 'no-referrer',
     ...extra
@@ -175,6 +177,8 @@ export function finderServer(opts: {
     const url = new URL(req.url, origin)
     if (url.pathname === '/') return reply(res, 200, page, 'text/html; charset=utf-8')
     if (url.pathname === '/finder.js') return reply(res, 200, script, 'text/javascript; charset=utf-8')
+    if (url.pathname === '/finder-offline-db.js') return reply(res, 200, offlineDb, 'text/javascript; charset=utf-8')
+    if (url.pathname === '/finder-preview-catalogue.js') return reply(res, 200, previewCatalogue, 'text/javascript; charset=utf-8')
     if (url.pathname === '/finder.css') return reply(res, 200, style, 'text/css; charset=utf-8')
 
     const reserved = url.pathname === '/api/search' ? searchSlot

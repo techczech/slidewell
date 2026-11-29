@@ -1,0 +1,48 @@
+// All material stays in the browser profile at this origin. The host has no read or write route to it.
+export function result(request) {
+  return new Promise((resolve, reject) => {
+    request.onsuccess = () => resolve(request.result)
+    request.onerror = () => reject(request.error)
+  })
+}
+
+let opening
+
+function open() {
+  if (opening) return opening
+  const request = indexedDB.open('slidewell-air-finder', 1)
+  request.onupgradeneeded = () => {
+    const db = request.result
+    db.createObjectStore('previews', { keyPath: 'key' }).createIndex('library', 'item.libraryId')
+    db.createObjectStore('settings')
+  }
+  opening = result(request).then((db) => {
+    db.onversionchange = () => {
+      db.close()
+      opening = undefined
+    }
+    return db
+  }).catch((error) => {
+    opening = undefined
+    throw error
+  })
+  return opening
+}
+
+export async function offlineTransaction(names, mode, action) {
+  const db = await open()
+  const transaction = db.transaction(names, mode)
+  const done = new Promise((resolve, reject) => {
+    transaction.oncomplete = resolve
+    transaction.onabort = () => reject(transaction.error ?? new Error('Local storage write cancelled'))
+  })
+  try {
+    const value = await action(...names.map((name) => transaction.objectStore(name)))
+    await done
+    return value
+  } catch (error) {
+    try { transaction.abort() } catch { /* It may already have aborted. */ }
+    await done.catch(() => {})
+    throw error
+  }
+}

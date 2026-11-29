@@ -1,3 +1,5 @@
+import { previewCatalogue } from './finder-preview-catalogue.js'
+
 const byId = (id) => document.getElementById(id)
 const status = byId('status')
 const results = byId('results')
@@ -10,6 +12,16 @@ let searchRequest = new AbortController()
 let selectionRequest
 let provenanceUrl
 let libraryId
+const cache = previewCatalogue()
+const deferredPreviews = new WeakMap()
+const visiblePreviews = new IntersectionObserver((entries) => {
+  for (const { target, isIntersecting } of entries) {
+    if (!isIntersecting) continue
+    visiblePreviews.unobserve(target)
+    deferredPreviews.get(target)?.()
+    deferredPreviews.delete(target)
+  }
+})
 
 async function request(path, signal) {
   let response
@@ -36,6 +48,7 @@ async function describe(signal) {
   byId('related').hidden = !library.meaning
   byId('query').placeholder = library.meaning ? 'Words you remember or a topic' : 'Words you remember'
   if (!library.meaning) byId('mode').value = 'words'
+  return library
 }
 
 function resetDetail() {
@@ -52,16 +65,36 @@ function resetDetail() {
   byId('related').disabled = false
 }
 
-function render(target, items) {
+function showPreview(image, item, signal, defer = false) {
+  async function load() {
+    if (signal.aborted) return
+    const blob = await cache.preview(item, signal).catch(() => undefined)
+    if (blob && !signal.aborted) {
+      const url = URL.createObjectURL(blob)
+      image.addEventListener('load', () => URL.revokeObjectURL(url), { once: true, signal })
+      image.addEventListener('error', () => URL.revokeObjectURL(url), { once: true, signal })
+      signal.addEventListener('abort', () => URL.revokeObjectURL(url), { once: true })
+      image.src = url
+    }
+  }
+  if (defer) {
+    deferredPreviews.set(image, load)
+    visiblePreviews.observe(image)
+    signal.addEventListener('abort', () => visiblePreviews.unobserve(image), { once: true })
+  } else {
+    void load()
+  }
+}
+
+function render(target, items, signal) {
   target.replaceChildren(...items.map((item, index) => {
     const button = document.createElement('button')
     button.type = 'button'
     button.className = 'card'
     button.setAttribute('aria-pressed', 'false')
     const image = document.createElement('img')
-    if (index > 2) image.loading = 'lazy'
     image.alt = ''
-    image.src = '/api/preview/' + item.ref
+    showPreview(image, item, signal, index > 2)
     const heading = document.createElement('strong')
     heading.textContent = item.title
     const source = document.createElement('small')
@@ -83,7 +116,8 @@ function select(item) {
   selection = item
   selectionRequest = new AbortController()
   const preview = byId('preview')
-  preview.src = '/api/preview/' + item.ref
+  preview.removeAttribute('src')
+  showPreview(preview, item, selectionRequest.signal)
   preview.alt = item.title
   byId('title').textContent = item.title
   byId('source').textContent = item.source + ' · ' + item.libraryId
@@ -103,11 +137,13 @@ byId('search').addEventListener('submit', async (event) => {
   results.replaceChildren()
   status.textContent = 'Searching…'
   try {
-    await describe(signal)
+    const library = await describe(signal)
     const query = new URLSearchParams({ q, mode: byId('mode').value })
     const { items } = await (await request('/api/search?' + query, signal)).json()
     if (signal.aborted) return
-    render(results, items)
+    await cache.remember(library, items).catch(() => {})
+    if (signal.aborted) return
+    render(results, items, signal)
     status.textContent = items.length ? `${items.length} shown` : 'No matches in the available library.'
   } catch (error) {
     if (!signal.aborted) status.textContent = error.message
@@ -124,7 +160,9 @@ byId('related').addEventListener('click', async () => {
   try {
     const { items } = await (await request('/api/related/' + item.ref, signal)).json()
     if (signal.aborted) return
-    render(similar, items)
+    await cache.remember({ libraryId: item.libraryId }, items).catch(() => {})
+    if (signal.aborted) return
+    render(similar, items, signal)
     byId('neighbours').hidden = !items.length
     transfer.textContent = items.length ? '' : 'No similar items in this library.'
   } catch (error) {
