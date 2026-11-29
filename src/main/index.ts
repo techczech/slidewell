@@ -419,6 +419,8 @@ else
   })
 
 app.whenReady().then(async () => {
+  if (!singleInstance) return
+
   const stopUsageRecovery = talkUsage.startRecovery((check) => {
     const onFocus = (_event: Electron.Event, window: BrowserWindow) => {
       if (window === mainWindow && !window.isDestroyed()) check()
@@ -431,7 +433,6 @@ app.whenReady().then(async () => {
     talkUsage.close()
   })
 
-  if (!singleInstance) return
   const hadConfiguration = hadUpdateConfiguration(app.getPath('userData'))
   let updates: ReturnType<typeof installUpdateNotices> | undefined
   // --- shared settings (settings-host.ts): store + migration from config.json, Settings window, menu bar, key slots ---
