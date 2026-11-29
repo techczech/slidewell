@@ -1,4 +1,5 @@
 import { previewCatalogue } from './finder-preview-catalogue.js'
+import { downloadRendition } from './finder-rendition-download.js'
 
 const byId = (id) => document.getElementById(id)
 const status = byId('status')
@@ -179,20 +180,13 @@ byId('download').addEventListener('click', async () => {
   button.disabled = true
   transfer.textContent = 'Verifying the full-size rendition…'
   try {
-    const response = await request('/api/download/' + item.ref, signal)
-    const bytes = await response.arrayBuffer()
-    const sha256 = Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256', bytes)),
-      (byte) => byte.toString(16).padStart(2, '0')).join('')
+    const { rendition, sha256 } = await downloadRendition(item, signal, request)
     if (signal.aborted) return
-    if (sha256 !== response.headers.get('X-SlideWell-SHA256')) {
-      throw new Error('The download did not match its expected hash. Try again.')
-    }
-    const type = response.headers.get('Content-Type')
     const filename = 'slidewell-' + sha256.slice(0, 12)
-    const url = URL.createObjectURL(new Blob([bytes], { type }))
+    const url = URL.createObjectURL(rendition)
     const link = document.createElement('a')
     link.href = url
-    link.download = filename + '.' + type.split('/')[1]
+    link.download = filename + '.' + rendition.type.split('/')[1]
     link.click()
     setTimeout(() => URL.revokeObjectURL(url), 10_000)
     const { libraryId, corpusId, itemId, source, sourceRevision, indexGeneration, title } = item

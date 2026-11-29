@@ -11,6 +11,8 @@ import script from './finder.js?raw'
 import style from './finder.css?raw'
 import offlineDb from './finder-offline-db.js?raw'
 import previewCatalogue from './finder-preview-catalogue.js?raw'
+import renditionDownload from './finder-rendition-download.js?raw'
+import pinnedPacks from './finder-pinned-packs.js?raw'
 
 const PREVIEW_WIDTH = 480
 const PREVIEW_TTL_MS = 2 * 60_000
@@ -179,6 +181,8 @@ export function finderServer(opts: {
     if (url.pathname === '/finder.js') return reply(res, 200, script, 'text/javascript; charset=utf-8')
     if (url.pathname === '/finder-offline-db.js') return reply(res, 200, offlineDb, 'text/javascript; charset=utf-8')
     if (url.pathname === '/finder-preview-catalogue.js') return reply(res, 200, previewCatalogue, 'text/javascript; charset=utf-8')
+    if (url.pathname === '/finder-rendition-download.js') return reply(res, 200, renditionDownload, 'text/javascript; charset=utf-8')
+    if (url.pathname === '/finder-pinned-packs.js') return reply(res, 200, pinnedPacks, 'text/javascript; charset=utf-8')
     if (url.pathname === '/finder.css') return reply(res, 200, style, 'text/css; charset=utf-8')
 
     const reserved = url.pathname === '/api/search' ? searchSlot

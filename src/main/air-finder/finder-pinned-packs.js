@@ -1,0 +1,52 @@
+import { offlineTransaction, result } from './finder-offline-db.js'
+import { checkedSource } from './finder-preview-catalogue.js'
+import { downloadRendition } from './finder-rendition-download.js'
+
+const encoder = new TextEncoder()
+const keyFor = (libraryId, operationId) => JSON.stringify([libraryId, operationId])
+
+export function packSource(item, libraryId, operationId, budget) {
+  const source = checkedSource(item, libraryId)
+  if (!source || typeof operationId !== 'string' || !operationId || operationId.length > 128 ||
+      !Number.isSafeInteger(budget) || budget <= 0) {
+    throw new Error('A selected result, operation ID and explicit pin budget are required.')
+  }
+  return source
+}
+
+export function sameSource(a, b) {
+  return a.libraryId === b.libraryId && a.corpusId === b.corpusId &&
+    a.itemId === b.itemId && a.sourceRevision === b.sourceRevision
+}
+
+export async function writePack(packs, settings, operationId, item, verified, budget) {
+  const key = keyFor(item.libraryId, operationId)
+  const existing = await result(packs.get(key))
+  if (existing) {
+    if (!sameSource(existing.item, item)) throw new Error('The operation already pins a different source.')
+    return existing
+  }
+  const metadata = { key, operationId, item, sha256: verified.sha256, cachedAt: Date.now() }
+  const bytes = encoder.encode(JSON.stringify(metadata)).byteLength + verified.rendition.size
+  const used = (await result(settings.get('pinBytes'))) ?? 0
+  if (used + bytes > budget) throw new Error('The pin budget would be exceeded.')
+  const pack = { ...metadata, bytes, rendition: verified.rendition }
+  await result(packs.add(pack))
+  await result(settings.put(used + bytes, 'pinBytes'))
+  return pack
+}
+
+export function readPack(libraryId, operationId) {
+  return offlineTransaction(['packs'], 'readonly', (packs) => result(packs.get(keyFor(libraryId, operationId))))
+}
+
+// The caller must supply the chosen result and its storage budget. Search never calls this.
+export async function pinPack({ libraryId, item, operationId, budget, signal, request }) {
+  const source = packSource(item, libraryId, operationId, budget)
+  const verified = await downloadRendition(item, signal, request, budget)
+  signal?.throwIfAborted()
+  return offlineTransaction(['packs', 'settings'], 'readwrite', (packs, settings) => {
+    signal?.throwIfAborted()
+    return writePack(packs, settings, operationId, source, verified, budget)
+  })
+}
