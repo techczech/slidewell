@@ -3,15 +3,23 @@ import { NotIndexedError, type Scored } from '../picture-search/engine'
 import type { RelatedReply } from './related-worker'
 import type { FinderRankingScope } from './ranking-scope'
 
+// Settle ranking before the finder's 20 s socket inactivity timeout.
+const RELATED_DEADLINE_MS = 5_000
+
 export function createRelatedRanker(indexFile: string) {
   let worker: ReturnType<typeof createWorker> | undefined
-  let pending: { resolve: (hits: Scored[]) => void; reject: (error: Error) => void } | undefined
+  let pending: {
+    resolve: (hits: Scored[]) => void
+    reject: (error: Error) => void
+    timer: ReturnType<typeof setTimeout>
+  } | undefined
   let closed = false
 
   function settle(reply: RelatedReply) {
     const request = pending
     pending = undefined
     if (!request) return
+    clearTimeout(request.timer)
     if ('failed' in reply) request.reject(new Error('Finder picture index unavailable'))
     else if (reply.hits === null) request.reject(new NotIndexedError('Seed has no stored vector'))
     else request.resolve(reply.hits)
@@ -32,25 +40,31 @@ export function createRelatedRanker(indexFile: string) {
     return current
   }
 
+  function retire(current: ReturnType<typeof createWorker>) {
+    worker = undefined
+    settle({ failed: true })
+    // Detach first so any final message or exit cannot settle the next request.
+    return current.terminate()
+  }
+
   return {
     query(imageId: string, scope: FinderRankingScope): Promise<Scored[]> {
       return new Promise((resolve, reject) => {
         if (closed || pending) return reject(new Error('Finder picture index unavailable'))
-        worker ??= start()
-        pending = { resolve, reject }
+        const current = worker ??= start()
+        const stop = () => { void retire(current).catch(() => {}) }
+        const timer = setTimeout(stop, RELATED_DEADLINE_MS)
+        pending = { resolve, reject, timer }
         try {
-          worker.postMessage({ imageId, ...scope })
+          current.postMessage({ imageId, ...scope })
         } catch {
-          settle({ failed: true })
+          stop()
         }
       })
     },
     close() {
       closed = true
-      const current = worker
-      worker = undefined
-      settle({ failed: true })
-      return current?.terminate()
+      if (worker) return retire(worker)
     }
   }
 }
