@@ -19,17 +19,29 @@ export function sameSource(a, b) {
     a.itemId === b.itemId && a.sourceRevision === b.sourceRevision
 }
 
-export async function writePack(packs, settings, operationId, item, verified, budget) {
+function packMetadata(item, operationId, sha256, cachedAt) {
+  return { key: keyFor(item.libraryId, operationId), operationId, item, sha256, cachedAt }
+}
+
+export function packBytes(item, operationId, sha256, size, cachedAt) {
+  return encoder.encode(JSON.stringify(packMetadata(item, operationId, sha256, cachedAt))).byteLength + size
+}
+
+export async function writePack(packs, settings, operationId, item, verified, budget, releaseBytes = 0) {
   const key = keyFor(item.libraryId, operationId)
   const existing = await result(packs.get(key))
   if (existing) {
-    if (!sameSource(existing.item, item)) throw new Error('The operation already pins a different source.')
+    if (!sameSource(existing.item, item) || existing.sha256 !== verified.sha256) {
+      throw new Error('The operation already pins a different source.')
+    }
     return existing
   }
-  const metadata = { key, operationId, item, sha256: verified.sha256, cachedAt: Date.now() }
-  const bytes = encoder.encode(JSON.stringify(metadata)).byteLength + verified.rendition.size
+  const cachedAt = Date.now()
+  const metadata = packMetadata(item, operationId, verified.sha256, cachedAt)
+  const bytes = packBytes(item, operationId, verified.sha256, verified.rendition.size, cachedAt)
   const used = (await result(settings.get('pinBytes'))) ?? 0
-  if (used + bytes > budget) throw new Error('The pin budget would be exceeded.')
+  const reserved = (await result(settings.get('pendingPinBytes'))) ?? 0
+  if (used + reserved - releaseBytes + bytes > budget) throw new Error('The pin budget would be exceeded.')
   const pack = { ...metadata, bytes, rendition: verified.rendition }
   await result(packs.add(pack))
   await result(settings.put(used + bytes, 'pinBytes'))

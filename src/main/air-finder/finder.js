@@ -1,6 +1,7 @@
 import { previewCatalogue } from './finder-preview-catalogue.js'
 import { downloadRendition, verifyDownload } from './finder-rendition-download.js'
 import { checkLibrary, lastLibrary, localWords } from './finder-local-words.js'
+import { resumeMatchingPacks } from './finder-pack-requests.js'
 
 const byId = (id) => document.getElementById(id)
 const status = byId('status')
@@ -205,6 +206,7 @@ byId('search').addEventListener('submit', async (event) => {
     await cache.remember(library, items).catch(() => {})
     if (signal.aborted) return
     render(results, items, signal)
+    void resumeMatchingPacks(library, items).catch(() => {})
     status.textContent = items.length ? `${items.length} shown` : 'No matches in the available library.'
   } catch (error) {
     if (signal.aborted) return

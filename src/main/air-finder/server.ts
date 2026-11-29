@@ -15,6 +15,7 @@ import renditionDownload from './finder-rendition-download.js?raw'
 import pinnedPacks from './finder-pinned-packs.js?raw'
 import localWords from './finder-local-words.js?raw'
 import offlineShell from './finder-offline-shell.js?raw'
+import packRequests from './finder-pack-requests.js?raw'
 
 const JAVASCRIPT = 'text/javascript; charset=utf-8'
 const assets: Record<string, [string, string]> = {
@@ -25,7 +26,8 @@ const assets: Record<string, [string, string]> = {
   '/finder-preview-catalogue.js': [previewCatalogue, JAVASCRIPT],
   '/finder-rendition-download.js': [renditionDownload, JAVASCRIPT],
   '/finder-pinned-packs.js': [pinnedPacks, JAVASCRIPT],
-  '/finder-local-words.js': [localWords, JAVASCRIPT]
+  '/finder-local-words.js': [localWords, JAVASCRIPT],
+  '/finder-pack-requests.js': [packRequests, JAVASCRIPT]
 }
 const shellVersion = createHash('sha256').update(JSON.stringify(assets)).update(offlineShell).digest('hex')
 const shellWorker = `const CACHE_NAME = "slidewell-finder-shell-${shellVersion}";\n` +

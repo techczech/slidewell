@@ -10,7 +10,7 @@ let opening
 
 function open() {
   if (opening) return opening
-  const request = indexedDB.open('slidewell-air-finder', 2)
+  const request = indexedDB.open('slidewell-air-finder', 3)
   request.onupgradeneeded = ({ oldVersion }) => {
     const db = request.result
     if (oldVersion < 1) {
@@ -19,6 +19,9 @@ function open() {
     }
     if (oldVersion < 2) {
       db.createObjectStore('packs', { keyPath: 'key' }).createIndex('library', 'item.libraryId')
+    }
+    if (oldVersion < 3) {
+      db.createObjectStore('operations', { keyPath: 'key' }).createIndex('library', 'item.libraryId')
     }
   }
   opening = result(request).then((db) => {
