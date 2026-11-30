@@ -139,6 +139,47 @@ export function listTriageLookAlikes(wellRoot: string, scope: TriageLookAlikeSco
   }
 }
 
+export type TriageKeeperResult = { status: 'recorded' | 'stale' | 'conflict' }
+
+/**
+ * Save one explicit group choice as an atomic batch of new decisions. Re-read the comparison
+ * within the decision store's write lock so a scan or another decision cannot win between the
+ * check and the insert. The caller must fetch and confirm a new comparison after a stale result.
+ */
+export function recordTriageKeeper(
+  wellRoot: string,
+  scope: TriageLookAlikeScope,
+  token: string,
+  keeperHash: string
+): TriageKeeperResult {
+  const file = triageDb(wellRoot)
+  if (!existsSync(file)) return { status: 'stale' }
+  const db = new DatabaseSync(file)
+  try {
+    db.exec('PRAGMA busy_timeout=4000; BEGIN IMMEDIATE')
+    const now = Date.now()
+    const group = readTriageLookAlikes(db, wellRoot, scope, now).find((g) => g.token === token)
+    if (!group?.members.some((r) => r.hash === keeperHash)) return { status: 'stale' }
+
+    const writes: Array<{ hash: string; state: 'selected' | 'excluded' }> = []
+    for (const row of group.members) {
+      const keeper = row.hash === keeperHash
+      const state = keeper ? 'selected' : 'excluded'
+      if (row.state === 'undecided') writes.push({ hash: row.hash, state })
+      else if (row.state !== state && !(keeper && row.state === 'included')) return { status: 'conflict' }
+    }
+
+    const put = db.prepare('INSERT INTO triage_decisions (hash, state, decided_at, well_id) VALUES (?, ?, ?, NULL)')
+    const at = new Date(now).toISOString()
+    for (const { hash, state } of writes) put.run(hash, state, at)
+    db.exec('COMMIT')
+    return { status: 'recorded' }
+  } finally {
+    // SQLite rolls back an open transaction on close, including any partially applied inserts.
+    db.close()
+  }
+}
+
 export async function triageCounts(wellRoot: string): Promise<TriageCounts> {
   const db = triageDb(wellRoot)
   const empty: TriageCounts = { undecided: 0, selected: 0, included: 0, excluded: 0, total: 0 }
