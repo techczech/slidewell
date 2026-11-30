@@ -9,7 +9,9 @@ import { run } from '../src/main/sqlite'
 import { ensureWell } from '../src/main/well'
 import { loadUsage, type ScanOutcome, type UsageMap } from '../src/main/talk-usage'
 
-const { nativeWatch, read, list } = vi.hoisted(() => ({ nativeWatch: vi.fn(), read: vi.fn(), list: vi.fn() }))
+const { nativeWatch, read, list, usageScript } = vi.hoisted(() => ({
+  nativeWatch: vi.fn(), read: vi.fn(), list: vi.fn(), usageScript: vi.fn<(file: string, script: string) => string | undefined>()
+}))
 vi.mock('electron', () => ({ clipboard: {}, nativeImage: {}, shell: {} }))
 vi.mock('node:fs', async (load) => {
   const actual = await load<typeof import('node:fs')>()
@@ -23,6 +25,14 @@ vi.mock('node:fs', async (load) => {
       read(args[0])
       return actual.readFileSync(...args)
     }
+  }
+})
+vi.mock('../src/main/sqlite', async (load) => {
+  const actual = await load<typeof import('../src/main/sqlite')>()
+  return {
+    ...actual,
+    runScript: (file: string, script: string, timeout: number) =>
+      actual.runScript(file, usageScript(file, script) ?? script, timeout)
   }
 })
 
@@ -459,4 +469,87 @@ describe('vault pool recovery through Used in talks search', () => {
       vi.useRealTimers()
     }
   })
+
+  const titled = (title: string): string =>
+    `---\ntitle: ${title}\nauto_title_slide: false\n---\n\n### One\n![](assets/img-aaaaaaa.png)\n`
+
+  function failUsageWrites(well: string, count: number): void {
+    let attempts = 0
+    usageScript.mockImplementation((file, script) => {
+      if (file !== join(well, 'well.db') || ++attempts > count) return undefined
+      // Fail inside the transaction after the old rows were replaced, so SQLite must roll back.
+      return script.replace('\nCOMMIT;', `\nINSERT INTO injected_failure_${attempts} VALUES (1);\nCOMMIT;`)
+    })
+  }
+
+  it('keeps the last SQLite snapshot across failed writes and checks the source before retrying', async () => {
+    vi.useFakeTimers()
+    const f = await fixture()
+    const stop = f.svc.startRecovery(() => () => undefined)
+    try {
+      f.add()
+      await f.svc.refresh()
+      expect(f.svc.usage().get(id)).toEqual([use])
+      writeFileSync(f.outline, titled('Draft A'))
+      failUsageWrites(f.well, 2)
+      await f.svc.refresh()
+
+      read.mockClear()
+      list.mockClear()
+      await nextMinute(f.svc)
+      expect(read).not.toHaveBeenCalledWith(f.outline)
+      expect(list).not.toHaveBeenCalledWith(f.vault)
+      expect(f.svc.usage().get(id)).toEqual([use])
+      expect((await loadUsage(f.well, f.vault)).get(id)).toEqual([use])
+      expect(f.log).toHaveBeenCalledExactlyOnceWith(expect.stringContaining('injected_failure_1'))
+
+      writeFileSync(f.outline, titled('Draft B'))
+      await nextMinute(f.svc)
+      expect(read).toHaveBeenCalledWith(f.outline)
+      expect(f.svc.usage().get(id)).toEqual([{ ...use, title: 'Draft B' }])
+      expect((await loadUsage(f.well, f.vault)).get(id)).toEqual([{ ...use, title: 'Draft B' }])
+      expect(f.log).toHaveBeenCalledTimes(2)
+      expect(f.log).toHaveBeenLastCalledWith('talk usage recovered')
+    } finally {
+      usageScript.mockReset()
+      stop()
+      f.svc.close()
+      vi.useRealTimers()
+    }
+  })
+
+  it.each(['replace vault', 'add nested outline'] as const)(
+    'rediscovers outlines before retrying a failed write when an edit can %s', async (change) => {
+      vi.useFakeTimers()
+      const f = await fixture()
+      const nested = join(f.vault, 'nested')
+      mkdirSync(nested)
+      const stop = f.svc.startRecovery(() => () => undefined)
+      try {
+        f.add()
+        await f.svc.refresh()
+        failUsageWrites(f.well, 1)
+        await f.svc.refresh()
+        expect(f.log).toHaveBeenCalledExactlyOnceWith(expect.stringContaining('write-failed'))
+
+        const relPath = change === 'replace vault' ? 'new-outline.md' : join('nested', 'new-outline.md')
+        if (change === 'replace vault') {
+          renameSync(f.vault, f.vault + '-previous')
+          mkdirSync(f.vault)
+          symlinkSync(dirname(f.poolImage), join(f.vault, '_assets'))
+        }
+        writeFileSync(join(f.vault, relPath), titled('New invented talk'))
+        await nextMinute(f.svc)
+        const newUse = { ...use, title: 'New invented talk', relPath }
+        const expected = change === 'replace vault' ? [newUse] : [use, newUse]
+        expect(f.svc.usage().get(id)).toEqual(expected)
+        expect((await loadUsage(f.well, f.vault)).get(id)).toEqual(expected)
+      } finally {
+        usageScript.mockReset()
+        stop()
+        f.svc.close()
+        vi.useRealTimers()
+      }
+    }
+  )
 })
