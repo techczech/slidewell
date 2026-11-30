@@ -1,6 +1,7 @@
 import { chromium } from 'playwright'
 import { expect, test } from 'vitest'
 import { fixtureService } from './support/finder-service'
+import { useFinderModules } from './support/finder-offline-browser'
 
 test('the finder serves the browser preview catalogue as a static module', async () => {
   const host = await fixtureService()
@@ -19,6 +20,7 @@ test.skipIf(process.env.SLIDEWELL_FINDER_DOM !== '1')('the finder keeps only che
     const browser = await chromium.launch({ headless: true })
     try {
       const page = await browser.newPage({ acceptDownloads: true })
+      await useFinderModules(page)
       await page.goto(host.base)
       await page.getByRole('searchbox').fill('lantern')
       await page.getByRole('button', { name: 'Search', exact: true }).click()
@@ -32,7 +34,7 @@ test.skipIf(process.env.SLIDEWELL_FINDER_DOM !== '1')('the finder keeps only che
 
       const result = await page.evaluate(async () => {
         const asset = '/finder-preview-catalogue.js'
-        const { previewCatalogue, PREVIEW_BUDGET } = await import(asset)
+        const { previewCatalogue, PREVIEW_BUDGET } = await window.importFinderAsset(asset)
         const cache = previewCatalogue()
         const library = await (await fetch('/api/library')).json()
         const original = await cache.list(library.libraryId)

@@ -1,6 +1,7 @@
 import { chromium } from 'playwright'
 import { expect, test } from 'vitest'
 import { fixtureService } from './support/finder-service'
+import { useFinderModules } from './support/finder-offline-browser'
 
 test('the finder serves the explicit pack client as a static module', async () => {
   const host = await fixtureService()
@@ -17,12 +18,13 @@ test.skipIf(process.env.SLIDEWELL_FINDER_DOM !== '1')('pinning uses the checked 
     const browser = await chromium.launch({ headless: true })
     try {
       const page = await browser.newPage()
+      await useFinderModules(page)
       await page.goto(host.base)
       const saved = await page.evaluate(async () => {
         const packsAsset = '/finder-pinned-packs.js'
         const previewsAsset = '/finder-preview-catalogue.js'
-        const { pinPack, readPack } = await import(packsAsset)
-        const { previewCatalogue } = await import(previewsAsset)
+        const { pinPack, readPack } = await window.importFinderAsset(packsAsset)
+        const { previewCatalogue } = await window.importFinderAsset(previewsAsset)
         const library = await (await fetch('/api/library')).json()
         const { items } = await (await fetch('/api/search?mode=words&q=lantern')).json()
         const item = items.find((entry) => entry.corpusId === 'well')
@@ -71,7 +73,7 @@ test.skipIf(process.env.SLIDEWELL_FINDER_DOM !== '1')('pinning uses the checked 
       await page.reload()
       const pack = await page.evaluate(async () => {
         const packsAsset = '/finder-pinned-packs.js'
-        const { readPack } = await import(packsAsset)
+        const { readPack } = await window.importFinderAsset(packsAsset)
         const { item, rendition, sha256, cachedAt } = await readPack('fixture-library', 'chosen')
         return { item, bytes: [...new Uint8Array(await rendition.arrayBuffer())], sha256, cachedAt,
           other: await readPack('another-library', 'chosen') }
