@@ -4,6 +4,7 @@ import sharp from 'sharp'
 import { chromium } from 'playwright'
 import { expect, test } from 'vitest'
 import { fixtureService } from './support/finder-service'
+import { useFinderModules } from './support/finder-offline-browser'
 
 test('the finder serves the explicit request and resume client', async () => {
   const host = await fixtureService()
@@ -20,13 +21,14 @@ test.skipIf(process.env.SLIDEWELL_FINDER_DOM !== '1')('only explicit requests su
     const browser = await chromium.launch({ headless: true })
     try {
       const context = await browser.newContext()
+      await useFinderModules(context)
       let page = await context.newPage()
       await page.goto(host.base)
       const partial = await page.evaluate(async () => {
         const queueAsset = '/finder-pack-requests.js'
         const packAsset = '/finder-pinned-packs.js'
-        const { queuePack, resumePack, cancelPack, readPackRequest } = await import(queueAsset)
-        const { readPack } = await import(packAsset)
+        const { queuePack, resumePack, cancelPack, readPackRequest } = await window.importFinderAsset(queueAsset)
+        const { readPack } = await window.importFinderAsset(packAsset)
         const library = await (await fetch('/api/library')).json()
         const { items } = await (await fetch('/api/search?mode=words&q=lantern')).json()
         const stable = items.find((entry) => entry.title === 'Lantern survey 1.1')
@@ -84,7 +86,7 @@ test.skipIf(process.env.SLIDEWELL_FINDER_DOM !== '1')('only explicit requests su
       await search()
       await page.waitForFunction(async () => {
         const asset = '/finder-pack-requests.js'
-        const { readPackRequest } = await import(asset)
+        const { readPackRequest } = await window.importFinderAsset(asset)
         return (await readPackRequest('fixture-library', 'survive')).state === 'complete' &&
           (await readPackRequest('fixture-library', 'changed')).state === 'conflict'
       })
@@ -92,8 +94,8 @@ test.skipIf(process.env.SLIDEWELL_FINDER_DOM !== '1')('only explicit requests su
       const after = await page.evaluate(async () => {
         const queueAsset = '/finder-pack-requests.js'
         const packAsset = '/finder-pinned-packs.js'
-        const { readPackRequest, resumeMatchingPacks } = await import(queueAsset)
-        const { readPack } = await import(packAsset)
+        const { readPackRequest, resumeMatchingPacks } = await window.importFinderAsset(queueAsset)
+        const { readPack } = await window.importFinderAsset(packAsset)
         const library = await (await fetch('/api/library')).json()
         const { items } = await (await fetch('/api/search?mode=words&q=lantern')).json()
         await resumeMatchingPacks(library, items)
