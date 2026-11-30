@@ -11,7 +11,7 @@
  * When the containment check refuses well.db (`checkWellDb`), the feature stays off for that vault:
  * no watcher, no scan, no table touched, and the reason is logged.
  */
-import { checkWellDb, isVaultChangeRelevant, loadUsage, scanTalkUsage, type ScanOutcome, type UsageMap } from './talk-usage'
+import { checkWellDb, isVaultChangeRelevant, loadUsage, scanTalkUsage, type PoolCheckState, type ScanOutcome, type UsageMap } from './talk-usage'
 import { createSourceWatcher } from './source-watcher'
 
 export interface UsageWatch { close(): void }
@@ -25,7 +25,7 @@ export interface TalkUsageDeps {
   notify: (r: { ok: boolean; reason: string }) => void
   mayStart?: () => boolean
   log?: (message: string) => void
-  scan?: (wellRoot: string, vaultRoot: string, isCurrent: () => boolean, knownPool?: string) => Promise<ScanOutcome>
+  scan?: (wellRoot: string, vaultRoot: string, isCurrent: () => boolean, knownPool?: PoolCheckState) => Promise<ScanOutcome>
   load?: (wellRoot: string, vaultRoot: string) => Promise<UsageMap>
 }
 
@@ -45,7 +45,14 @@ export interface TalkUsageService {
 
 type Kind = 'sync' | 'scan' | 'check-pool'
 interface Task { kind: Kind; promise: Promise<void>; resolve: () => void }
-interface Active { key: string; well: string; vault: string; watch: UsageWatch; poolKey?: string }
+interface Active {
+  key: string
+  well: string
+  vault: string
+  watch: UsageWatch
+  poolState?: PoolCheckState
+  failure?: string
+}
 
 function watchVault(vault: string, onChange: () => void): UsageWatch {
   const watcher = createSourceWatcher(() => onChange(), 4000, 30000)
@@ -127,7 +134,7 @@ export function createTalkUsageService(deps: TalkUsageDeps): TalkUsageService {
     if (closed || !a) return
     const isCurrent = (): boolean => !closed && active === a && keyOf(deps.wellRoot(), deps.vaultRoot()) === a.key
     if (!isCurrent()) return
-    const outcome = await scan(a.well, a.vault, isCurrent, checkPool ? a.poolKey : undefined)
+    const outcome = await scan(a.well, a.vault, isCurrent, checkPool ? a.poolState : undefined)
     if (!isCurrent() || outcome.status === 'unchanged') return
     if (outcome.status === 'ok') {
       let loaded: UsageMap | null = null
@@ -135,12 +142,23 @@ export function createTalkUsageService(deps: TalkUsageDeps): TalkUsageService {
       if (!isCurrent()) return
       if (loaded) {
         usage = loaded
-        a.poolKey = outcome.poolKey
+        a.poolState = { poolKey: outcome.poolKey }
+        if (a.failure) log('talk usage recovered')
+        a.failure = undefined
       }
     } else if (outcome.reason === 'superseded') {
       return
     } else {
-      log(`talk usage kept as it was: ${outcome.reason}${outcome.detail ? ` (${outcome.detail})` : ''}`)
+      // Missing vaults and unavailable pools have no membership to cache. When they return,
+      // retry the scan even if the pool matches the last published snapshot.
+      a.poolState = outcome.poolState
+      const failure = `${outcome.reason}${outcome.detail ? ` (${outcome.detail})` : ''}`
+      if (failure !== a.failure) {
+        a.failure = failure
+        log(`talk usage kept as it was: ${failure}`)
+      } else if (checkPool) {
+        return
+      }
     }
     deps.notify({ ok: outcome.status === 'ok', reason: outcome.status === 'ok' ? '' : outcome.reason })
   }
