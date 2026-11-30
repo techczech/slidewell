@@ -1,7 +1,10 @@
 import { readFileSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { expect, it } from 'vitest'
-import { listTriageLookAlikes, recordTriageKeeper, setTriageDecision } from '../src/main/triage'
+import { ReviewService } from '../src/main/review/service'
+import { loadLabelled, SorterStore } from '../src/main/sorter/store'
+import { listTriage, listTriageLookAlikes, recordTriageKeeper, setTriageDecision } from '../src/main/triage'
+import { readAppTallies } from '../src/main/triage-apps'
 import { triageLookAlikeFixture } from './triage-look-alike-fixture'
 
 const scope = { sort: 'date-asc' } as const
@@ -23,21 +26,48 @@ async function comparisonFixture() {
   return { ...f, decisions, sourceBytes, group }
 }
 
-it('records select and exclude together and preserves existing decisions and source bytes', async () => {
+it('records the selected keeper and preserves existing decisions and source bytes', async () => {
   const f = await comparisonFixture()
   const decisionBytes = Buffer.from(JSON.stringify(f.decisions()))
   const files = f.sourceBytes()
   expect(recordTriageKeeper(f.root, scope, f.group.token, 'B')).toEqual({ status: 'recorded' })
   const recorded = f.decisions()
   expect(recorded.map(({ hash, state }) => [hash, state])).toEqual([
-    ['A', 'excluded'], ['B', 'selected'], ['C', 'excluded'], ['D', 'excluded'], ['old-keeper', 'selected']
+    ['B', 'selected'], ['D', 'excluded'], ['old-keeper', 'selected']
   ])
-  expect(new Set(recorded.slice(0, 3).map((r) => r.decided_at)).size).toBe(1)
-  expect(Buffer.from(JSON.stringify(recorded.slice(3)))).toEqual(decisionBytes)
+  expect(Buffer.from(JSON.stringify(recorded.slice(1)))).toEqual(decisionBytes)
   expect(f.sourceBytes()).toEqual(files)
 })
 
-it.each(['later human decision', 'missing member', 'second insert fails'] as const)(
+it('leaves alternatives undecided in Triage, Review, sorter training and app tallies', async () => {
+  const f = await comparisonFixture()
+  const alternatives = ['A', 'C']
+  const sorter = new SorterStore(f.root)
+  try {
+    sorter.writeProposals(['A', 'B', 'C', 'D'].map((hash) => ({
+      hash, proposal: 'doubtful', confidence: 0.5, pKeep: 0.5, reason: 'fixture', rule: null
+    })), 'fixture', null)
+  } finally {
+    sorter.close()
+  }
+  const review = new ReviewService({
+    wellRoot: () => f.root, archiveRoot: () => f.root, sourceRoot: () => f.root, thumbUrl: (path) => path
+  })
+
+  expect(recordTriageKeeper(f.root, scope, f.group.token, 'B')).toEqual({ status: 'recorded' })
+  expect(f.decisions().filter(({ hash }) => alternatives.includes(String(hash)))).toEqual([])
+  expect((await listTriage(f.root, '', 'undecided', scope.sort)).map(({ hash }) => hash)).toEqual(alternatives)
+  expect(await review.piles()).toMatchObject({
+    needALook: 2, kept: { total: 1, items: [{ hash: 'B' }] },
+    throwaway: { total: 1, items: [{ hash: 'D' }] }, bin: { total: 0 }
+  })
+  expect(loadLabelled(f.root).map(({ hash, truth }) => [hash, truth])).toEqual([['D', 'throwaway']])
+  expect(readAppTallies(f.root)).toMatchObject([
+    { app: 'Preview', kept: 1, thrownAway: 1, rows: { undecided: 2, selected: 1, included: 0, excluded: 1 } }
+  ])
+})
+
+it.each(['later human decision', 'missing member', 'keeper insert fails'] as const)(
   'writes nothing when a checked choice cannot finish (%s)',
   async (change) => {
     const f = await comparisonFixture()
@@ -48,15 +78,15 @@ it.each(['later human decision', 'missing member', 'second insert fails'] as con
       f.sql((db) => db.prepare('DELETE FROM triage_fts WHERE hash = ?').run('C'))
     } else {
       f.sql((db) => db.exec(`
-        CREATE TRIGGER fail_second_choice BEFORE INSERT ON triage_decisions
-        WHEN NEW.hash = 'B' AND EXISTS (SELECT 1 FROM triage_decisions WHERE hash = 'A')
-        BEGIN SELECT RAISE(ABORT, 'second write failed'); END
+        CREATE TRIGGER fail_keeper_choice AFTER INSERT ON triage_decisions
+        WHEN NEW.hash = 'B'
+        BEGIN SELECT RAISE(FAIL, 'keeper write failed'); END
       `))
     }
     const before = readFileSync(f.file)
     const files = f.sourceBytes()
     const choose = () => recordTriageKeeper(f.root, scope, f.group.token, 'B')
-    if (change === 'second insert fails') expect(choose).toThrow('second write failed')
+    if (change === 'keeper insert fails') expect(choose).toThrow('keeper write failed')
     else expect(choose()).toEqual({ status: 'stale' })
     expect(readFileSync(f.file)).toEqual(before)
     expect(f.sourceBytes()).toEqual(files)

@@ -142,9 +142,9 @@ export function listTriageLookAlikes(wellRoot: string, scope: TriageLookAlikeSco
 export type TriageKeeperResult = { status: 'recorded' | 'stale' | 'conflict' }
 
 /**
- * Save one explicit group choice as an atomic batch of new decisions. Re-read the comparison
- * within the decision store's write lock so a scan or another decision cannot win between the
- * check and the insert. The caller must fetch and confirm a new comparison after a stale result.
+ * Stage only the keeper, leaving the alternatives' decisions untouched. Re-read the comparison
+ * within the decision store's write lock so a scan or a decision cannot intervene between
+ * the check and the insert. A stale result requires a fresh comparison.
  */
 export function recordTriageKeeper(
   wellRoot: string,
@@ -159,23 +159,25 @@ export function recordTriageKeeper(
     db.exec('PRAGMA busy_timeout=4000; BEGIN IMMEDIATE')
     const now = Date.now()
     const group = readTriageLookAlikes(db, wellRoot, scope, now).find((g) => g.token === token)
-    if (!group?.members.some((r) => r.hash === keeperHash)) return { status: 'stale' }
+    const keeper = group?.members.find((r) => r.hash === keeperHash)
+    if (!group || !keeper) return { status: 'stale' }
 
-    const writes: Array<{ hash: string; state: 'selected' | 'excluded' }> = []
     for (const row of group.members) {
-      const keeper = row.hash === keeperHash
-      const state = keeper ? 'selected' : 'excluded'
-      if (row.state === 'undecided') writes.push({ hash: row.hash, state })
-      else if (row.state !== state && !(keeper && row.state === 'included')) return { status: 'conflict' }
+      if (row.state === 'undecided') continue
+      const compatible = row === keeper
+        ? row.state === 'selected' || row.state === 'included'
+        : row.state === 'excluded'
+      if (!compatible) return { status: 'conflict' }
     }
 
-    const put = db.prepare('INSERT INTO triage_decisions (hash, state, decided_at, well_id) VALUES (?, ?, ?, NULL)')
-    const at = new Date(now).toISOString()
-    for (const { hash, state } of writes) put.run(hash, state, at)
+    if (keeper.state === 'undecided') {
+      db.prepare("INSERT INTO triage_decisions (hash, state, decided_at, well_id) VALUES (?, 'selected', ?, NULL)")
+        .run(keeperHash, new Date(now).toISOString())
+    }
     db.exec('COMMIT')
     return { status: 'recorded' }
   } finally {
-    // SQLite rolls back an open transaction on close, including any partially applied inserts.
+    // SQLite rolls back an open transaction on close, including on an insert failure.
     db.close()
   }
 }
