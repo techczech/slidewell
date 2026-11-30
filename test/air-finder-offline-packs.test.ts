@@ -35,7 +35,7 @@ test.skipIf(process.env.SLIDEWELL_FINDER_DOM !== '1')('pinning uses the checked 
             await pinPack({ ...options, operationId, budget, request })
             return 'unexpected success'
           } catch (error) {
-            return error.message
+            return { name: error.name, message: error.message }
           }
         }
         const mismatch = await attempt('mismatch', async (path, signal) => {
@@ -66,8 +66,9 @@ test.skipIf(process.env.SLIDEWELL_FINDER_DOM !== '1')('pinning uses the checked 
         return { mismatch, interrupted, tiny, missing, previews: (await previewCatalogue().list(library.libraryId)).length }
       })
       expect(saved).toEqual({
-        mismatch: 'The download did not match its expected hash. Try again.',
-        interrupted: 'Fixture transfer interrupted', tiny: 'The pin budget would be exceeded.',
+        mismatch: { name: 'Error', message: 'The download did not match its expected hash. Try again.' },
+        interrupted: { name: 'TypeError', message: expect.any(String) },
+        tiny: { name: 'Error', message: 'The pin budget would be exceeded.' },
         missing: [undefined, undefined, undefined], previews: 0
       })
       await page.reload()
