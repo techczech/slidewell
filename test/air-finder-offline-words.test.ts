@@ -2,6 +2,7 @@ import { readFile } from 'node:fs/promises'
 import { chromium } from 'playwright'
 import { expect, test } from 'vitest'
 import { fixtureService } from './support/finder-service'
+import { useFinderModules } from './support/finder-offline-browser'
 
 test('the offline shell worker is served as JavaScript without caching its HTTP response', async () => {
   const host = await fixtureService()
@@ -21,6 +22,7 @@ test.skipIf(process.env.SLIDEWELL_FINDER_DOM !== '1')('the real search uses the 
     const browser = await chromium.launch({ headless: true })
     try {
       const context = await browser.newContext({ acceptDownloads: true })
+      await useFinderModules(context)
       const page = await context.newPage()
       const search = async (text: string) => {
         await page.getByRole('searchbox').fill(text)
@@ -34,8 +36,8 @@ test.skipIf(process.env.SLIDEWELL_FINDER_DOM !== '1')('the real search uses the 
       const source = await page.evaluate(async () => {
         const asset = '/finder-preview-catalogue.js'
         const packsAsset = '/finder-pinned-packs.js'
-        const { previewCatalogue } = await import(asset)
-        const { pinPack } = await import(packsAsset)
+        const { previewCatalogue } = await window.importFinderAsset(asset)
+        const { pinPack } = await window.importFinderAsset(packsAsset)
         const cache = previewCatalogue()
         const library = await (await fetch('/api/library')).json()
         const { items } = await (await fetch('/api/search?mode=words&q=lantern')).json()
