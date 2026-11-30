@@ -6,7 +6,7 @@ import { DatabaseSync } from 'node:sqlite'
 import { setTimeout as delay } from 'node:timers/promises'
 import { MODEL_DIM, MODEL_DIR_NAME } from '../src/main/picture-search/model-manifest.ts'
 import { copyCachedPictureModel, readVerifiedPictureModel } from './support/cached-picture-model.mjs'
-import { HIDDEN_WELL, makeFinderFixture, OTHER_SLIDE, OUT_OF_SCOPE_SLIDE, SHOWN_SLIDE, SHOWN_WELL } from './support/finder-fixture.mjs'
+import { finderVector, makeFinderFixture, OTHER_SLIDE, SECOND_OTHER_SLIDE, seedFinderVectors, SHOWN_SLIDE, SHOWN_WELL } from './support/finder-fixture.mjs'
 import { launchHidden } from './support/scratch.mjs'
 import { finish } from './support/result.mjs'
 
@@ -19,55 +19,10 @@ const root = mkdtempSync(join(cache, 'f-'))
 const browserPort = 8870
 const wordsPath = '/api/search?mode=words&q=lantern'
 const wellId = `well:${SHOWN_WELL}`
-const otherSecondSlide = 'slide:fixture-deck-2#2'
-const expected = [wellId, OTHER_SLIDE, otherSecondSlide]
+const expected = [wellId, OTHER_SLIDE, SECOND_OTHER_SLIDE]
 const fixture = await makeFinderFixture(root)
 const { scope } = fixture
-const storePath = join(scope.wellRoot, 'picture-search.db')
-
-function vector(score) {
-  const buffer = Buffer.alloc(MODEL_DIM * 4)
-  buffer.writeFloatLE(score, 0)
-  buffer.writeFloatLE(Math.sqrt(1 - score ** 2), 4)
-  return buffer
-}
-
-function seedVectors() {
-  const db = new DatabaseSync(storePath)
-  try {
-    db.exec(`PRAGMA journal_mode=WAL;
-      CREATE TABLE meta(key TEXT PRIMARY KEY, value TEXT NOT NULL);
-      CREATE TABLE vectors(id TEXT PRIMARY KEY, kind TEXT NOT NULL,
-        presentation_id TEXT, slide_order INTEGER, well_id TEXT, path TEXT NOT NULL,
-        file_size INTEGER NOT NULL, file_mtime_ms INTEGER NOT NULL, embedded_at TEXT NOT NULL,
-        vector BLOB NOT NULL);
-      BEGIN`)
-    db.prepare('INSERT INTO meta VALUES (?, ?)').run('slide_archive_root', scope.archiveRoot)
-    const add = db.prepare("INSERT INTO vectors VALUES (?, ?, NULL, NULL, NULL, '', 0, 0, '', ?)")
-    add.run(SHOWN_SLIDE, 'slide', vector(1))
-    add.run('slide:fixture-deck-1#2', 'slide', vector(1))
-    add.run(OUT_OF_SCOPE_SLIDE, 'slide', vector(1))
-    add.run(`well:${HIDDEN_WELL}`, 'well-image', vector(1))
-    add.run('well:f00000000001', 'well-image', vector(1))
-    // Equal scores across kinds must retain the original scan order.
-    add.run(wellId, 'well-image', vector(0.8))
-    add.run(OTHER_SLIDE, 'slide', vector(0.8))
-    add.run(otherSecondSlide, 'slide', vector(0.6))
-    const low = vector(0.1)
-    const high = vector(1)
-    for (let deck = 0; deck < 360; deck++) {
-      const id = `invented-${deck}`
-      if (deck < 359) scope.presentations.push(id)
-      for (let order = 1; order <= 100; order++) {
-        add.run(`slide:${id}#${order}`, 'slide', deck < 359 ? low : high)
-      }
-    }
-    for (let i = 0; i < 6300; i++) add.run(`triage:invented-${i}`, 'triage', high)
-    db.exec('COMMIT')
-  } finally {
-    db.close()
-  }
-}
+const storePath = seedFinderVectors(scope, MODEL_DIM)
 
 const timestamp = () => performance.timeOrigin + performance.now()
 function query(socketPath, path, started = timestamp()) {
@@ -191,13 +146,13 @@ async function run(round, checkStale) {
       if (rankStart !== null) {
         const writer = new DatabaseSync(storePath)
         try {
-          writer.prepare('UPDATE vectors SET vector = ? WHERE id = ?').run(vector(0.95), otherSecondSlide)
-          assertItems(await local(relatedPath), [otherSecondSlide, wellId, OTHER_SLIDE])
-          writer.prepare('DELETE FROM vectors WHERE id = ?').run(otherSecondSlide)
+          writer.prepare('UPDATE vectors SET vector = ? WHERE id = ?').run(finderVector(0.95, MODEL_DIM), SECOND_OTHER_SLIDE)
+          assertItems(await local(relatedPath), [SECOND_OTHER_SLIDE, wellId, OTHER_SLIDE])
+          writer.prepare('DELETE FROM vectors WHERE id = ?').run(SECOND_OTHER_SLIDE)
           assertItems(await local(relatedPath), [wellId, OTHER_SLIDE])
           writer.prepare("INSERT INTO vectors VALUES (?, 'slide', NULL, NULL, NULL, '', 0, 0, '', ?)")
-            .run(otherSecondSlide, vector(0.95))
-          assertItems(await local(relatedPath), [otherSecondSlide, wellId, OTHER_SLIDE])
+            .run(SECOND_OTHER_SLIDE, finderVector(0.95, MODEL_DIM))
+          assertItems(await local(relatedPath), [SECOND_OTHER_SLIDE, wellId, OTHER_SLIDE])
         } finally {
           writer.close()
         }
@@ -207,7 +162,7 @@ async function run(round, checkStale) {
       assert.equal((await local(`/api/related/${wellRef}`)).status, 404)
       assert.equal((await local(`/api/preview/${wellRef}`)).status, 404)
       assert.equal((await local(`/api/download/${wellRef}`)).status, 404)
-      assertItems(await local(relatedPath), rankStart === null ? expected.slice(1) : [otherSecondSlide, OTHER_SLIDE])
+      assertItems(await local(relatedPath), rankStart === null ? expected.slice(1) : [SECOND_OTHER_SLIDE, OTHER_SLIDE])
       const render = join(scope.archiveRoot, 'extracted', 'fixture-deck-1', 'renders', 'slide_0001.webp')
       writeFileSync(render, fixture.bytes)
       assert.equal((await local(relatedPath)).status, 404)
@@ -220,7 +175,6 @@ async function run(round, checkStale) {
 }
 
 console.log(`Cold finder scratch: ${root}; 42308 vectors of ${MODEL_DIM} dimensions`)
-seedVectors()
 const samples = []
 const rounds = process.argv.includes('--once') ? 1 : 3
 for (let round = 1; round <= rounds; round++) samples.push(await run(round, round === rounds))
