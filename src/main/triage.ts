@@ -16,7 +16,9 @@ import { ingestScreenshot, ingestVideo, recordWellSource } from './well'
 import { appKey, tallyTriageStates, planSelectedImport, type TriageCounts } from './triage-logic'
 import { DatabaseSync } from 'node:sqlite'
 import { pileOf, type ProposalLabel } from './review/piles'
-import { hiddenFromLists } from './review/store'
+import { hiddenIn } from './review/store'
+import { groupTriageRows, type TriageLookAlikeGroup } from './look-alike/triage-groups'
+import { GROUP_LIMIT } from './look-alike/merge-clusters'
 import { ensureTriage, triageDb } from './triage-store'
 
 export { downloadBackoffMs, scanTriageSource, type ScanListing, type ScanOptions } from './triage-scan'
@@ -53,50 +55,88 @@ const LIST_COLS =
 
 export type TriageSort = 'scanned' | 'date-desc' | 'date-asc'
 
-async function hasProposals(db: string): Promise<boolean> {
-  const r = await query<{ n: number }>(db, "SELECT COUNT(*) AS n FROM sqlite_master WHERE name = 'sorter_proposals'", [])
-  if (!r[0] || Number(r[0].n) === 0) return false
-  // the review columns arrive with the sorter store's migration; an older table lacks them
-  const cols = await query<{ name: string }>(db, "SELECT name FROM pragma_table_info('sorter_proposals')", [])
-  return cols.some((c) => c.name === 'throwaway_since')
+export type TriageLookAlikeScope = {
+  raw?: string
+  state?: string
+  sort?: TriageSort
+  limit?: number
+  offset?: number
+  apps?: string[] | null
 }
 
-/**
- * Browse/search the triage index. sort: scanned (default) | date-desc | date-asc (by file mtime).
- *
- * Review piles (ticket 08): an emptied item is gone, and an item in the review's Bin is no longer
- * findable. Which items those are comes from the review's pure clock (piles.ts via hiddenFromLists),
- * never a second date rule here; an unreadable or missing date keeps an item in Throwaway, listed.
- *
- * `apps` (ticket 20): only screenshots from these apps; '' is "app not known". Names compare as
- * appKey does (trimmed, without case): the spellings in the index that match are worked out here and
- * the query names exactly those. Null or empty = every app.
- */
-export async function listTriage(wellRoot: string, raw: string, state: string, sort: TriageSort = 'scanned', limit = 150, offset = 0, now = Date.now(), apps: string[] | null = null): Promise<TriageRow[]> {
-  const db = triageDb(wellRoot)
-  if (!existsSync(db)) return []
-  const withProposals = await hasProposals(db)
-  const hidden = [...hiddenFromLists(wellRoot, now)]
+function readTriageRows(
+  db: DatabaseSync,
+  { raw = '', state = 'all', sort = 'scanned', limit = 150, offset = 0, apps }: TriageLookAlikeScope,
+  now: number,
+  imagesOnly = false
+): TriageRow[] {
+  // Older sorter tables lack the review columns.
+  const withProposals = Boolean(db.prepare("SELECT 1 FROM pragma_table_info('sorter_proposals') WHERE name = 'throwaway_since'").get())
+  const hidden = [...hiddenIn(db, now)]
   const conds = ["COALESCE(d.state, 'undecided') != 'emptied'"]
-  if (hidden.length) conds.push(`triage_fts.hash NOT IN (${hidden.map(() => '?').join(',')})`)
-  if (state && state !== 'all') conds.push(`COALESCE(d.state, 'undecided') = '${state.replace(/[^a-z]/g, '')}'`)
-  let spellings: string[] = []
+  const params: Array<string | number> = []
+  if (imagesOnly) conds.push("triage_fts.kind = 'image'")
+  if (hidden.length) {
+    conds.push(`triage_fts.hash NOT IN (${hidden.map(() => '?').join(',')})`)
+    params.push(...hidden)
+  }
+  if (state && state !== 'all') {
+    conds.push("COALESCE(d.state, 'undecided') = ?")
+    params.push(state.replace(/[^a-z]/g, ''))
+  }
   if (apps?.length) {
     const wanted = new Set(apps.map(appKey))
-    const known = await query<{ app: string | null }>(db, "SELECT DISTINCT COALESCE(app, '') AS app FROM triage_fts", [])
-    spellings = known.map((r) => String(r.app ?? '')).filter((a) => wanted.has(appKey(a)))
+    const known = db.prepare("SELECT DISTINCT COALESCE(app, '') AS app FROM triage_fts").all()
+    const spellings = known.map((r) => String(r.app ?? '')).filter((a) => wanted.has(appKey(a)))
     if (!spellings.length) return []
     conds.push(`COALESCE(triage_fts.app, '') IN (${spellings.map(() => '?').join(',')})`)
+    params.push(...spellings)
   }
-  const join = `triage_fts LEFT JOIN triage_decisions d ON d.hash = triage_fts.hash${withProposals ? ' LEFT JOIN sorter_proposals p ON p.hash = triage_fts.hash' : ''}`
+  const matching = raw.trim().length >= 2
+  if (matching) {
+    conds.push('triage_fts MATCH ?')
+    params.push(safeFtsQuery(raw))
+  }
+  const from = `triage_fts LEFT JOIN triage_decisions d ON d.hash = triage_fts.hash${withProposals ? ' LEFT JOIN sorter_proposals p ON p.hash = triage_fts.hash' : ''}`
   const cols = LIST_COLS + (withProposals ? ', d.decided_at, p.proposal, p.proposed_at, p.throwaway_since' : ', d.decided_at, NULL AS proposal, NULL AS proposed_at, NULL AS throwaway_since')
-  const dateOrder = `ORDER BY CAST(triage_fts.mtime AS INTEGER) ${sort === 'date-asc' ? 'ASC' : 'DESC'}`
-  const useDate = sort === 'date-asc' || sort === 'date-desc'
-  if (raw && raw.trim().length >= 2) {
-    const q = safeFtsQuery(raw)
-    return query<TriageRow>(db, `SELECT ${cols} FROM ${join} WHERE triage_fts MATCH ? AND ${conds.join(' AND ')} ${useDate ? dateOrder : 'ORDER BY rank'} LIMIT ? OFFSET ?`, [q, ...hidden, ...spellings, limit, offset])
+  const dateOrder = `CAST(triage_fts.mtime AS INTEGER) ${sort === 'date-asc' ? 'ASC' : 'DESC'}`
+  const order = sort === 'date-asc' || sort === 'date-desc' ? dateOrder : matching ? 'rank' : 'triage_fts.scanned_at DESC'
+  const tieBreak = imagesOnly ? ', triage_fts.rowid' : ''
+  return db.prepare(`SELECT ${cols} FROM ${from} WHERE ${conds.join(' AND ')}
+    ORDER BY ${order}${tieBreak} LIMIT ? OFFSET ?`).all(...params, limit, offset) as unknown as TriageRow[]
+}
+
+/** Browse/search the current index, omitting the Review Bin and emptied items. */
+export async function listTriage(wellRoot: string, raw: string, state: string, sort: TriageSort = 'scanned', limit = 150, offset = 0, now = Date.now(), apps: string[] | null = null): Promise<TriageRow[]> {
+  const file = triageDb(wellRoot)
+  if (!existsSync(file)) return []
+  const db = new DatabaseSync(file, { readOnly: true })
+  try {
+    db.exec('PRAGMA busy_timeout=4000; BEGIN')
+    return readTriageRows(db, { raw, state, sort, limit, offset, apps }, now)
+  } finally {
+    db.close()
   }
-  return query<TriageRow>(db, `SELECT ${cols} FROM ${join} WHERE ${conds.join(' AND ')} ${useDate ? dateOrder : 'ORDER BY triage_fts.scanned_at DESC'} LIMIT ? OFFSET ?`, [...hidden, ...spellings, limit, offset])
+}
+
+function readTriageLookAlikes(db: DatabaseSync, wellRoot: string, scope: TriageLookAlikeScope, now: number): TriageLookAlikeGroup[] {
+  const limit = Math.min(GROUP_LIMIT, Math.trunc(scope.limit ?? 150))
+  const offset = Math.max(0, Math.trunc(scope.offset ?? 0))
+  if (!Number.isFinite(limit) || limit < 2 || !Number.isFinite(offset)) return []
+  return groupTriageRows(wellRoot, readTriageRows(db, { ...scope, limit, offset }, now, true))
+}
+
+/** Bounded appearance suggestions over current, filtered image rows and stored embeddings. */
+export function listTriageLookAlikes(wellRoot: string, scope: TriageLookAlikeScope = {}): TriageLookAlikeGroup[] {
+  const file = triageDb(wellRoot)
+  if (!existsSync(file)) return []
+  const db = new DatabaseSync(file, { readOnly: true })
+  try {
+    db.exec('PRAGMA busy_timeout=4000; BEGIN')
+    return readTriageLookAlikes(db, wellRoot, scope, Date.now())
+  } finally {
+    db.close()
+  }
 }
 
 export async function triageCounts(wellRoot: string): Promise<TriageCounts> {
