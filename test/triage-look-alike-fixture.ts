@@ -35,7 +35,7 @@ export async function triageLookAlikeFixture() {
   }
   function row(hash: string, mtime: number, { app = 'Preview', kind = 'image', filename = hash, words = 'dashboard' } = {}) {
     sql((db) => db.prepare(`INSERT INTO triage_fts (hash, kind, rel_path, filename, size, mtime, offline, ocr_text, scanned_at, source, app)
-      VALUES (?, ?, ?, ?, '1', ?, '1', ?, '2026-11-28', ?, ?)`).run(hash, kind, filename, String(mtime), words, root, app))
+      VALUES (?, ?, ?, ?, '1', ?, '1', ?, '2026-11-28', ?, ?)`).run(hash, kind, filename, filename, String(mtime), words, root, app))
   }
   return { root, file, pictureFile, sql, imageVector, row }
 }
