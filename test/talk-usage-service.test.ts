@@ -348,7 +348,7 @@ describe('vault pool recovery through Used in talks search', () => {
       f.add()
       await f.svc.refresh()
       expect(f.svc.usage().get(id)).toEqual([use])
-      writeFileSync(f.outline, '# Repaired talk\n\n### One\n![](assets/img-aaaaaaa.png)\n')
+      writeFileSync(f.outline, '---\ntitle: Repaired talk\nauto_title_slide: false\n---\n\n### One\n![](assets/img-aaaaaaa.png)\n')
       read.mockImplementation((path) => {
         if (path === f.outline) throw Object.assign(new Error('Fixture denies this outline'), { code: 'EACCES' })
       })
