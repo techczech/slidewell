@@ -7,7 +7,7 @@ import { install as installArchiveSearch } from '../src/main/archive-search-ipc'
 import type { AppHandle } from '../src/main/app-handle'
 import { run } from '../src/main/sqlite'
 import { ensureWell } from '../src/main/well'
-import { loadUsage, type ScanOutcome, type UsageMap } from '../src/main/talk-usage'
+import { loadUsage, scanTalkUsage, type ScanOutcome, type UsageMap } from '../src/main/talk-usage'
 
 const { nativeWatch, read, list } = vi.hoisted(() => ({ nativeWatch: vi.fn(), read: vi.fn(), list: vi.fn() }))
 vi.mock('electron', () => ({ clipboard: {}, nativeImage: {}, shell: {} }))
@@ -60,6 +60,111 @@ function harness(over: Partial<TalkUsageDeps> = {}) {
 }
 
 describe('talk usage service: one queue for switches and scans', () => {
+  it('starts exactly one watcher and publishes real usage when the configured vault arrives after startup', async () => {
+    vi.useFakeTimers()
+    const vault = join(fresh('mount'), 'vault')
+    const h = harness({ load: loadUsage, scan: scanTalkUsage })
+    const stop = h.svc.startRecovery(() => () => undefined)
+    try {
+      h.cfg.vault = vault
+      await h.svc.sync()
+      await vi.advanceTimersByTimeAsync(120_000)
+      await h.svc.idle()
+      expect(h.watchers).toEqual([])
+      expect(h.svc.usage().size).toBe(0)
+      expect(h.log).toHaveLength(1)
+
+      mkdirSync(join(vault, '_assets'), { recursive: true })
+      writeFileSync(join(vault, '_assets', 'img-aaaaaaa.png'), 'invented')
+      writeFileSync(join(vault, 'late-outline.md'), '---\ntitle: Late talk\nauto_title_slide: false\n---\n\n### One\n![](assets/img-aaaaaaa.png)\n')
+      await vi.advanceTimersByTimeAsync(60_000)
+      await h.svc.idle()
+      const expected = [{ title: 'Late talk', relPath: 'late-outline.md', slide: 1 }]
+      expect(h.svc.usage().get('aaaaaaa')).toEqual(expected)
+      expect((await loadUsage(h.well, vault)).get('aaaaaaa')).toEqual(expected)
+      await vi.advanceTimersByTimeAsync(120_000)
+      await h.svc.idle()
+      expect(h.watchers).toEqual([{ vault, live: true }])
+    } finally {
+      stop()
+      h.svc.close()
+      vi.useRealTimers()
+    }
+  })
+
+  it('keeps a well.db that is refused on arrival off on subsequent checks', async () => {
+    vi.useFakeTimers()
+    const vault = join(fresh('mount'), 'vault')
+    const load = vi.fn(async () => new Map())
+    const scan = vi.fn(async () => ok)
+    const h = harness({ load, scan })
+    const stop = h.svc.startRecovery(() => () => undefined)
+    try {
+      h.cfg.vault = vault
+      const db = join(h.well, 'well.db')
+      const target = join(vault, 'uncreated.db')
+      symlinkSync(target, db)
+      await h.svc.sync()
+      mkdirSync(vault)
+      await vi.advanceTimersByTimeAsync(60_000)
+      await h.svc.idle()
+      expect(h.notes.at(-1)).toEqual({ ok: false, reason: 'db-refused' })
+      expect(h.log.at(-1)).toContain('well.db is a symbolic link')
+      expect(existsSync(target)).toBe(false)
+
+      renameSync(db, join(h.well, 'parked-link'))
+      await vi.advanceTimersByTimeAsync(120_000)
+      await h.svc.idle()
+      expect(h.watchers).toEqual([])
+      expect(load).not.toHaveBeenCalled()
+      expect(scan).not.toHaveBeenCalled()
+      expect(h.svc.usage().size).toBe(0)
+    } finally {
+      stop()
+      h.svc.close()
+      vi.useRealTimers()
+    }
+  })
+
+  it('publishes nothing for a late vault overtaken during its snapshot load', async () => {
+    const waiting = join(fresh('mount'), 'vault')
+    const newer = fresh('new-configured-vault')
+    const g = gate()
+    const load = vi.fn(async (_well: string, vault: string) => {
+      if (vault === waiting) await g.wait
+      return usageFor(vault)
+    })
+    const scan = vi.fn(async () => ok)
+    const h = harness({ load, scan })
+    const focus = new EventEmitter()
+    const stop = h.svc.startRecovery((check) => {
+      focus.on('focus', check)
+      return () => focus.off('focus', check)
+    })
+    try {
+      h.cfg.vault = waiting
+      await h.svc.sync()
+      mkdirSync(waiting)
+      focus.emit('focus')
+      expect(load).toHaveBeenCalledWith(h.well, waiting)
+
+      h.cfg.vault = newer
+      const switched = h.svc.sync()
+      g.open()
+      await switched
+      await h.svc.idle()
+      expect(h.watchers).toEqual([{ vault: newer, live: true }])
+      expect(scan.mock.calls).toHaveLength(1)
+      expect(scan).toHaveBeenCalledWith(h.well, newer, expect.any(Function), undefined)
+      expect([...h.svc.usage().keys()]).toEqual([newer])
+      expect(h.notes.filter((n) => n.ok)).toHaveLength(2) // B loaded and B scanned
+    } finally {
+      g.open()
+      stop()
+      h.svc.close()
+    }
+  })
+
   it("overlapping switches: A paused at its await, B requested and completed, A resumed -> only B's watcher, B's usage", async () => {
     const A = fresh('vault-a')
     const B = fresh('vault-b')
