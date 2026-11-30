@@ -1,8 +1,26 @@
-import { describe, it, expect, afterAll } from 'vitest'
-import { mkdtempSync, mkdirSync, rmSync, realpathSync, symlinkSync, cpSync, existsSync } from 'node:fs'
+import { describe, it, expect, afterAll, vi } from 'vitest'
+import { mkdtempSync, mkdirSync, rmSync, realpathSync, symlinkSync, cpSync, existsSync, renameSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { createTalkUsageService, type TalkUsageDeps } from '../src/main/talk-usage-service'
-import type { ScanOutcome, UsageMap } from '../src/main/talk-usage'
+import { EventEmitter } from 'node:events'
+import { install as installArchiveSearch } from '../src/main/archive-search-ipc'
+import type { AppHandle } from '../src/main/app-handle'
+import { run } from '../src/main/sqlite'
+import { ensureWell } from '../src/main/well'
+import { loadUsage, type ScanOutcome, type UsageMap } from '../src/main/talk-usage'
+
+const { nativeWatch, read } = vi.hoisted(() => ({ nativeWatch: vi.fn(), read: vi.fn() }))
+vi.mock('electron', () => ({ clipboard: {}, nativeImage: {}, shell: {} }))
+vi.mock('node:fs', async (load) => {
+  const actual = await load<typeof import('node:fs')>()
+  return {
+    ...actual, watch: nativeWatch,
+    readFileSync: (...args: Parameters<typeof actual.readFileSync>) => {
+      read(args[0])
+      return actual.readFileSync(...args)
+    }
+  }
+})
 
 const scratch = realpathSync(mkdtempSync(join(__dirname, '.scratch-service-')))
 afterAll(() => rmSync(scratch, { recursive: true, force: true }))
@@ -15,7 +33,7 @@ const gate = (): { wait: Promise<void>; open: () => void } => {
   return { wait, open }
 }
 const usageFor = (vault: string): UsageMap => new Map([[vault, [{ title: vault, relPath: 'x-outline.md', slide: 1 }]]])
-const ok: ScanOutcome = { status: 'ok', summary: { talks: 1, references: 1, images: 1 } }
+const ok: ScanOutcome = { status: 'ok', poolKey: '', summary: { talks: 1, references: 1, images: 1 } }
 
 /** A service over fake I/O: real folders (so the containment check passes), recorded watchers and writes. */
 function harness(over: Partial<TalkUsageDeps> = {}) {
@@ -166,5 +184,145 @@ describe('talk usage service: one queue for switches and scans', () => {
     expect(existsSync(join(A, 'well.db')) || existsSync(join(B, 'well.db'))).toBe(false)
     svc.close()
     expect(live).toEqual([])
+  })
+})
+
+describe('vault pool recovery through Used in talks search', () => {
+  const id = 'aaaaaaa'
+  const filename = `img-${id}.png`
+  const use = { title: 'Invented Talk', relPath: 'sample-outline.md', slide: 1 }
+  const okNotice = { ok: true, reason: '' }
+  const image = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==', 'base64')
+
+  async function fixture() {
+    const well = fresh('recovery-well')
+    const vault = fresh('recovery-vault')
+    const pool = fresh('recovery-pool')
+    symlinkSync(pool, join(vault, '_assets'))
+    const outline = join(vault, use.relPath)
+    writeFileSync(outline, '---\ntitle: Invented Talk\nauto_title_slide: false\n---\n\n### One\n![](assets/img-aaaaaaa.png)\n')
+    await ensureWell(well)
+    await run(join(well, 'well.db'),
+      'INSERT INTO well_fts VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+      [id, 'sample', 'png', filename, 'vault', 'talkweaver', '', '', '', '2026-11-29'])
+    const focus = new EventEmitter()
+    const notes = vi.fn()
+    let emit: (event: string, name: string) => void = () => { throw new Error('No native watch installed') }
+    nativeWatch.mockImplementation((_path, _options, listener: typeof emit) => {
+      emit = listener
+      return Object.assign(new EventEmitter(), { close: () => undefined })
+    })
+    const svc = createTalkUsageService({
+      wellRoot: () => well,
+      vaultRoot: () => vault,
+      notify: notes,
+      log: () => undefined
+    })
+    const handlers = new Map<string, Parameters<AppHandle>[1]>()
+    installArchiveSearch({
+      appHandle: (channel, fn) => void handlers.set(channel, fn),
+      archiveRoot: () => '',
+      archiveAvailable: () => false,
+      othersArchiveRootResolved: () => '',
+      othersArchiveAvailable: () => false,
+      wellRootResolved: () => well,
+      detectVaultRoot: () => vault,
+      cacheDir: () => well,
+      swThumb: () => null,
+      resolveSwUrlReal: () => null,
+      pictureSearch: null,
+      talkUsage: svc
+    })
+    await svc.sync()
+    await svc.idle()
+    notes.mockClear()
+    read.mockClear()
+    return {
+      svc, notes, focus, well, vault, outline, poolImage: join(pool, filename),
+      add: () => writeFileSync(join(pool, filename), image),
+      emitRename: () => emit('rename', `_assets/${filename}`),
+      search: () => handlers.get('archive:search')!({} as Electron.IpcMainInvokeEvent, '', { from: 'talks' })
+    }
+  }
+
+  it('updates on an accepted rename before any timer or focus, even with an unchanged outline', async () => {
+    vi.useFakeTimers()
+    const f = await fixture()
+    try {
+      expect(await f.search()).toEqual([])
+      f.add()
+      f.emitRename()
+      await vi.advanceTimersByTimeAsync(3999)
+      expect(f.notes).not.toHaveBeenCalled()
+      expect(await f.search()).toEqual([])
+      await vi.advanceTimersByTimeAsync(1)
+      await f.svc.idle()
+      expect(f.svc.usage().get(id)).toEqual([use])
+      expect(await f.search()).toMatchObject([{ representative: { usedInTalks: 1, talkUses: [use] } }])
+      expect(f.notes).toHaveBeenCalledExactlyOnceWith(okNotice)
+    } finally {
+      f.svc.close()
+      vi.useRealTimers()
+    }
+  })
+
+  it('recovers silent pool additions and removals on the minute and on focus, skipping unchanged membership', async () => {
+    vi.useFakeTimers()
+    const f = await fixture()
+    try {
+      const stop = f.svc.startRecovery((check) => {
+        f.focus.on('focus', check)
+        return () => { f.focus.off('focus', check) }
+      })
+      try {
+        expect(await f.search()).toEqual([])
+        f.add()
+        await vi.advanceTimersByTimeAsync(59_999)
+        expect(await f.search()).toEqual([])
+        expect(f.notes).not.toHaveBeenCalled()
+        await vi.advanceTimersByTimeAsync(1)
+        await f.svc.idle()
+        expect(f.svc.usage().get(id)).toEqual([use])
+        expect(await f.search()).toMatchObject([{ representative: { usedInTalks: 1, talkUses: [use] } }])
+        expect(f.notes).toHaveBeenCalledExactlyOnceWith(okNotice)
+
+        read.mockClear()
+        f.notes.mockClear()
+        f.focus.emit('focus')
+        await vi.advanceTimersByTimeAsync(60_000)
+        await f.svc.idle()
+        expect(read).not.toHaveBeenCalledWith(f.outline)
+        expect(f.notes).not.toHaveBeenCalled()
+
+        renameSync(f.poolImage, join(f.vault, 'offline-image.png'))
+        await vi.advanceTimersByTimeAsync(60_000)
+        await f.svc.idle()
+        expect(f.svc.usage().get(id)).toBeUndefined()
+        expect(await f.search()).toEqual([])
+        expect(f.notes).toHaveBeenCalledExactlyOnceWith(okNotice)
+
+        f.notes.mockClear()
+        f.add()
+        f.focus.emit('focus')
+        await f.svc.idle()
+        expect(f.notes).toHaveBeenCalledExactlyOnceWith(okNotice)
+        expect(f.svc.usage().get(id)).toEqual([use])
+
+        f.notes.mockClear()
+        renameSync(join(f.vault, '_assets'), join(f.vault, '.previous-pool'))
+        symlinkSync(join(f.vault, 'unavailable'), join(f.vault, '_assets'))
+        await vi.advanceTimersByTimeAsync(60_000)
+        await f.svc.idle()
+        expect(f.notes).toHaveBeenCalledExactlyOnceWith({ ok: false, reason: 'read-failed' })
+        expect(f.svc.usage().get(id)).toEqual([use])
+        expect((await loadUsage(f.well, f.vault)).get(id)).toEqual([use])
+        expect(await f.search()).toMatchObject([{ representative: { usedInTalks: 1, talkUses: [use] } }])
+      } finally {
+        stop()
+      }
+    } finally {
+      f.svc.close()
+      vi.useRealTimers()
+    }
   })
 })

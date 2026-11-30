@@ -27,7 +27,8 @@ export type UsageMap = Map<string, TalkUse[]>
 export interface ScanSummary { talks: number; references: number; images: number }
 export type KeptReason = 'vault-unavailable' | 'read-failed' | 'db-refused' | 'superseded' | 'write-failed'
 export type ScanOutcome =
-  | { status: 'ok'; summary: ScanSummary }
+  | { status: 'ok'; summary: ScanSummary; poolKey: string }
+  | { status: 'unchanged' }
   | { status: 'kept'; reason: KeptReason; detail?: string }
 
 function dbPath(root: string): string {
@@ -149,18 +150,23 @@ export function readPool(vault: string): Set<string> | null {
 
 /**
  * Read every talk and replace the usage snapshot in one transaction. Read-only on the vault.
+ * A recovery check can pass its last published pool membership to skip an unchanged pool.
  * `isCurrent` lets the caller drop a result whose vault is no longer the current one; it is asked
  * again immediately before the write.
  */
-export async function scanTalkUsage(root: string, vaultRoot: string, isCurrent: () => boolean = () => true): Promise<ScanOutcome> {
+export async function scanTalkUsage(
+  root: string, vaultRoot: string, isCurrent: () => boolean = () => true, knownPool?: string
+): Promise<ScanOutcome> {
   const vault = real(vaultRoot)
   let isDir = false
   try { isDir = Boolean(vault) && statSync(vault!).isDirectory() } catch { /* raced away */ }
   if (!vault || !isDir) return { status: 'kept', reason: 'vault-unavailable' }
-  const found = findTalkFiles(vault)
-  if (!found.ok) return { status: 'kept', reason: 'read-failed', detail: 'a folder in the vault could not be read' }
   const pool = readPool(vault)
   if (!pool) return { status: 'kept', reason: 'read-failed', detail: 'the image pool could not be read' }
+  const poolKey = [...pool].sort().join(',')
+  if (poolKey === knownPool) return { status: 'unchanged' }
+  const found = findTalkFiles(vault)
+  if (!found.ok) return { status: 'kept', reason: 'read-failed', detail: 'a folder in the vault could not be read' }
   const rows: Array<[string, string, string, number]> = []
   const images = new Set<string>()
   for (const rel of found.files) {
@@ -191,7 +197,7 @@ export async function scanTalkUsage(root: string, vaultRoot: string, isCurrent: 
   } catch (e) {
     return { status: 'kept', reason: 'write-failed', detail: e instanceof Error ? e.message : String(e) }
   }
-  return { status: 'ok', summary: { talks: found.files.length, references: rows.length, images: images.size } }
+  return { status: 'ok', poolKey, summary: { talks: found.files.length, references: rows.length, images: images.size } }
 }
 
 /** Group table rows by image; one entry per talk (its earliest slide), talks in title order. */
