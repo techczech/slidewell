@@ -5,8 +5,8 @@ import { accessSync, constants, createReadStream, existsSync, mkdirSync, realpat
 import { dirname, join, resolve } from 'node:path'
 
 const [binary, scratch, port, flag, modelPath, ...extra] = process.argv.slice(2)
-assert(binary && scratch && port && !extra.length && (!flag || (flag === '--related' && modelPath)),
-  'Usage: node e2e/air-finder-packaged.mjs <executable> <fresh scratch path> <test browser port> [--related <verified model cache>]')
+assert(binary && scratch && port && !extra.length && (!flag || (['--related', '--recovery'].includes(flag) && modelPath)),
+  'Usage: node e2e/air-finder-packaged.mjs <executable> <fresh scratch path> <test browser port> [--related|--recovery <verified model cache>]')
 const browserPort = Number(port)
 assert(Number.isInteger(browserPort) && browserPort >= 1024 && browserPort <= 65535 && browserPort !== 8870,
   'Specify a test browser port distinct from the Air finder port')
@@ -31,7 +31,7 @@ mkdirSync(resolve(scratch), { mode: 0o700 })
 const root = realpathSync(scratch)
 process.env.SLIDEWELL_E2E_EXECUTABLE = executable
 const { runFinderJourney } = await import('./air-finder.mjs')
-if (flag === '--related') {
+if (flag) {
   const { MODEL_DIM } = await import('../src/main/picture-search/model-manifest.ts')
   const { copyCachedPictureModel, readVerifiedPictureModel } = await import('./support/cached-picture-model.mjs')
   const { finish } = await import('./support/result.mjs')
@@ -42,7 +42,9 @@ if (flag === '--related') {
     prepareRelated({ scope, profile }) {
       copyCachedPictureModel(model, profile)
       const indexPath = fixture.seedFinderVectors(scope, MODEL_DIM, { leaveSeedUnindexed: true })
-      return (journey) => checkPackagedRelated(journey, indexPath, fixture)
+      return flag === '--recovery'
+        ? (journey) => checkPackagedRecovery(journey, fixture)
+        : (journey) => checkPackagedRelated(journey, indexPath, fixture)
     }
   })
   finish(null)
@@ -70,8 +72,7 @@ async function checkPackagedRelated({ app, local, words, coastal }, indexPath, f
   const relatedPath = (item) => `/api/related/${item.ref}`
   const seed = words.find(({ itemId }) => itemId === SHOWN_SLIDE)
   const unindexed = coastal.find(({ itemId }) => itemId === UNINDEXED_SLIDE)
-  const window = await app.firstWindow()
-  await window.waitForFunction(async () => (await globalThis.sw?.picture.status())?.index.phase === 'paused')
+  await waitForPausedIndex(app)
   const before = await indexHashes(indexPath)
 
   await app.evaluate(({ app, BrowserWindow }) => {
@@ -133,5 +134,97 @@ async function checkPackagedRelated({ app, local, words, coastal }, indexPath, f
     })
   } finally {
     await app.evaluate(() => globalThis.packagedRelatedProbe.restore())
+  }
+}
+
+async function waitForPausedIndex(app) {
+  const window = await app.firstWindow()
+  await window.waitForFunction(async () => (await globalThis.sw?.picture.status())?.index.phase === 'paused')
+}
+
+async function stallFirstRelatedReply(app) {
+  await app.evaluate(() => {
+    const { Worker } = process.getBuiltinModule('node:worker_threads')
+    const post = Worker.prototype.postMessage
+    let stalled, emit, terminate, heldReply, retirement, release
+    const proof = { firstThread: null, replacementThread: null, terminateCalls: 0, staleUnindexed: false, replayed: false }
+
+    // Keep the real first worker's reply at the main-process message boundary. Delay its native
+    // termination until the replacement has a pending request so the retired listener sees it.
+    Worker.prototype.postMessage = function (message, ...args) {
+      if (!message?.imageId) return post.call(this, message, ...args)
+      if (!stalled) {
+        stalled = this
+        proof.firstThread = this.threadId
+        emit = this.emit
+        terminate = this.terminate
+        this.emit = function (event, ...values) {
+          if (event === 'message') {
+            heldReply = values[0]
+            return true
+          }
+          return emit.call(this, event, ...values)
+        }
+        this.terminate = function () {
+          proof.terminateCalls++
+          return retirement ??= new Promise((resolve, reject) => {
+            release = () => {
+              release = undefined
+              terminate.call(stalled).then(resolve, reject)
+            }
+          })
+        }
+      } else if (this !== stalled && proof.replacementThread === null) {
+        proof.replacementThread = this.threadId
+        proof.staleUnindexed = heldReply?.hits === null
+        if (heldReply !== undefined) proof.replayed = emit.call(stalled, 'message', heldReply)
+        release?.()
+      }
+      return post.call(this, message, ...args)
+    }
+    globalThis.packagedFinderRecovery = {
+      async result() {
+        await retirement
+        return proof
+      },
+      async restore() {
+        Worker.prototype.postMessage = post
+        if (!stalled) return
+        stalled.emit = emit
+        stalled.terminate = terminate
+        release?.()
+        await retirement
+      }
+    }
+  })
+}
+
+async function checkPackagedRecovery({ app, local, words, coastal }, fixture) {
+  const { OTHER_SLIDE, SECOND_OTHER_SLIDE, SHOWN_SLIDE, SHOWN_WELL, UNINDEXED_SLIDE } = fixture
+  const relatedPath = (item) => `/api/related/${item.ref}`
+  const seed = words.find(({ itemId }) => itemId === SHOWN_SLIDE)
+  const unindexed = coastal.find(({ itemId }) => itemId === UNINDEXED_SLIDE)
+  await waitForPausedIndex(app)
+  await stallFirstRelatedReply(app)
+  try {
+    const started = performance.now()
+    const refusal = await local(relatedPath(unindexed))
+    const elapsed = Math.round(performance.now() - started)
+    assert.equal(refusal.response.statusCode, 503, refusal.bytes.toString())
+    assert.deepEqual(JSON.parse(refusal.bytes), { error: 'Library or index unavailable on the host. Try again.' })
+    assert(elapsed >= 4_900 && elapsed <= 6_000, `Expected the five-second Related deadline, observed ${elapsed} ms`)
+
+    const response = await local(relatedPath(seed))
+    assert.equal(response.response.statusCode, 200, response.bytes.toString())
+    const rank = JSON.parse(response.bytes).items.map(({ itemId }) => itemId)
+    assert.deepEqual(rank, [`well:${SHOWN_WELL}`, OTHER_SLIDE, SECOND_OTHER_SLIDE])
+    const proof = await app.evaluate(() => globalThis.packagedFinderRecovery.result())
+    assert.equal(proof.terminateCalls, 1)
+    assert(proof.firstThread > 0 && proof.replacementThread > 0)
+    assert.notEqual(proof.firstThread, proof.replacementThread)
+    assert(proof.staleUnindexed && proof.replayed, 'The retired listener must see the real late reply')
+    console.log('PASS: packaged Related 503, replacement rank and ignored late reply', { elapsed, rank, ...proof })
+  } finally {
+    await app.evaluate(() => globalThis.packagedFinderRecovery.restore())
   }
 }
