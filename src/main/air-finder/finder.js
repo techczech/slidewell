@@ -1,9 +1,12 @@
 import { previewCatalogue } from './finder-preview-catalogue.js'
 import { downloadRendition, verifyDownload } from './finder-rendition-download.js'
-import { checkLibrary, lastLibrary, localWords } from './finder-local-words.js'
+import { checkLibrary, lastLibrary, localWords, rememberLibrary } from './finder-local-words.js'
+import { forgetLibrary } from './finder-offline-db.js'
 import { resumeMatchingPacks } from './finder-pack-requests.js'
 
 const byId = (id) => document.getElementById(id)
+const connection = byId('connection')
+const searchForm = byId('search')
 const status = byId('status')
 const results = byId('results')
 const detail = byId('detail')
@@ -16,8 +19,21 @@ let selectionRequest
 let localSelection
 let provenanceUrl
 let libraryId
+let differentKeptLibrary
 let shellRegistered = false
 const cache = previewCatalogue()
+const forgetCopy = document.createElement('button')
+forgetCopy.type = 'button'
+forgetCopy.hidden = true
+// Provisional mismatch copy and action label, pending the owner's wording decision.
+const differentLibraryMessage = 'This is a different library from the one kept on this computer.'
+forgetCopy.textContent = 'Forget the kept copy'
+const forgetScope = document.createElement('small')
+forgetScope.id = 'forget-copy-scope'
+forgetScope.hidden = true
+forgetScope.textContent = 'This removes its kept previews, words, pinned packs and pending operations from this browser.'
+forgetCopy.setAttribute('aria-describedby', forgetScope.id)
+connection.after(forgetScope, forgetCopy)
 const deferredPreviews = new WeakMap()
 const visiblePreviews = new IntersectionObserver((entries) => {
   for (const { target, isIntersecting } of entries) {
@@ -51,19 +67,20 @@ async function request(path, signal) {
 async function describe(signal) {
   const library = await (await request('/api/library', signal)).json()
   signal.throwIfAborted()
-  // Validate the response independently of whether local storage is available.
-  if (libraryId && libraryId !== library.libraryId) {
-    throw new Error('A different library or finder version answered. Check your connection.')
-  }
+  checkLibrary(library)
+  let kept
   try {
-    await checkLibrary(library)
+    kept = await rememberLibrary(library.libraryId)
   } catch (error) {
     if (!(error instanceof DOMException)) throw error
   }
   signal.throwIfAborted()
   libraryId = library.libraryId
+  differentKeptLibrary = kept === libraryId ? undefined : kept
+  forgetScope.hidden = forgetCopy.hidden = !differentKeptLibrary
   meaningOption().disabled = !library.meaning
-  byId('connection').textContent = library.meaning ? libraryId : libraryId + ' · Meaning unavailable'
+  connection.textContent = differentKeptLibrary ? differentLibraryMessage
+    : library.meaning ? libraryId : libraryId + ' · Meaning unavailable'
   byId('match').hidden = !library.meaning
   byId('related').hidden = !library.meaning
   byId('query').placeholder = library.meaning ? 'Words you remember or a topic' : 'Words you remember'
@@ -78,8 +95,33 @@ async function describe(signal) {
 
 const meaningOption = () => byId('mode').querySelector('option[value=meaning]')
 
+forgetCopy.addEventListener('click', async () => {
+  const previous = differentKeptLibrary
+  if (!previous || forgetCopy.disabled) return
+  forgetCopy.disabled = true
+  try {
+    await forgetLibrary(previous)
+  } catch {
+    status.textContent = 'Could not forget the kept copy. Try again.'
+    return
+  } finally {
+    forgetCopy.disabled = false
+  }
+  if (differentKeptLibrary !== previous) return
+  differentKeptLibrary = undefined
+  forgetScope.hidden = forgetCopy.hidden = true
+  if (byId('query').value.trim()) searchForm.requestSubmit()
+  else {
+    const { signal } = searchRequest
+    void describe(signal).catch((error) => {
+      if (!signal.aborted) connection.textContent = error.message
+    })
+  }
+})
+
 function showOffline(error) {
-  byId('connection').textContent = error.message
+  connection.textContent = error.message
+  forgetScope.hidden = forgetCopy.hidden = true
   byId('match').hidden = false
   meaningOption().disabled = true
 }
@@ -118,7 +160,7 @@ function resetDetail() {
 function showPreview(image, item, signal, defer = false, local) {
   async function load() {
     if (signal.aborted) return
-    const blob = local ? local.preview : await cache.preview(item, signal).catch(() => undefined)
+    const blob = local ? local.preview : await cache.preview(item, signal, !differentKeptLibrary).catch(() => undefined)
     if (blob && !signal.aborted) {
       const url = URL.createObjectURL(blob)
       image.addEventListener('load', () => URL.revokeObjectURL(url), { once: true, signal })
@@ -184,7 +226,7 @@ function select(item, local) {
   detail.hidden = false
 }
 
-byId('search').addEventListener('submit', async (event) => {
+searchForm.addEventListener('submit', async (event) => {
   event.preventDefault()
   const q = byId('query').value.trim()
   if (!q) return
@@ -203,10 +245,10 @@ byId('search').addEventListener('submit', async (event) => {
     if (!items.every((item) => item.libraryId === library.libraryId)) {
       throw new Error('A different library or finder version answered. Check your connection.')
     }
-    await cache.remember(library, items).catch(() => {})
+    if (!differentKeptLibrary) await cache.remember(library, items).catch(() => {})
     if (signal.aborted) return
     render(results, items, signal)
-    void resumeMatchingPacks(library, items).catch(() => {})
+    if (!differentKeptLibrary) void resumeMatchingPacks(library, items).catch(() => {})
     status.textContent = items.length ? `${items.length} shown` : 'No matches in the available library.'
   } catch (error) {
     if (signal.aborted) return
@@ -242,7 +284,7 @@ byId('related').addEventListener('click', async () => {
     if (!items.every((entry) => entry.libraryId === item.libraryId)) {
       throw new Error('A different library or finder version answered. Check your connection.')
     }
-    await cache.remember({ libraryId: item.libraryId }, items).catch(() => {})
+    if (!differentKeptLibrary) await cache.remember({ libraryId: item.libraryId }, items).catch(() => {})
     if (signal.aborted) return
     render(similar, items, signal)
     byId('neighbours').hidden = !items.length
@@ -295,7 +337,7 @@ byId('download').addEventListener('click', async () => {
 const initialSignal = searchRequest.signal
 describe(initialSignal).catch(async (error) => {
   if (initialSignal.aborted) return
-  byId('connection').textContent = error.message
+  connection.textContent = error.message
   if (error instanceof HostUnavailable && await lastLibrary().catch(() => undefined) && !initialSignal.aborted) {
     showOffline(error)
   }

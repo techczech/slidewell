@@ -67,13 +67,14 @@ export function previewCatalogue({ budget = PREVIEW_BUDGET } = {}) {
       })
     },
 
-    async preview(item, signal) {
+    async preview(item, signal, keep = true) {
       const path = '/api/preview/' + item.ref
       const response = await fetch(path, { signal, redirect: 'error' })
       if (!response.ok || response.url !== new URL(path, location.origin).href ||
           response.headers.get('Content-Type') !== 'image/webp') return
       const preview = await response.blob()
       signal?.throwIfAborted()
+      if (!keep) return preview
       await write(async (entries, put) => {
         signal?.throwIfAborted()
         const previous = await result(entries.get(keyFor(item)))
