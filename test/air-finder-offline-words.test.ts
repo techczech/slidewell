@@ -48,10 +48,12 @@ test.skipIf(process.env.SLIDEWELL_FINDER_DOM !== '1')('the real search uses the 
         await pinPack({ libraryId: library.libraryId, item: pinned, operationId: 'offline-use', budget: 1024 * 1024 })
         return first
       })
+      // Keep API transport unavailable across the service-worker navigation as well.
+      await page.route('**/api/**', (route) => route.abort('internetdisconnected'))
       await context.setOffline(true)
       await page.reload()
+      await page.waitForFunction(() => document.querySelector<HTMLOptionElement>('option[value=meaning]')?.disabled)
       await page.getByLabel('Match').waitFor()
-      expect(await page.getByRole('option', { name: 'Meaning' }).isDisabled()).toBe(true)
       await search('"lantern survey"')
       await page.getByRole('button', { name: /Lantern survey 1.1/ }).click()
       expect(await page.locator('#source').textContent()).toContain(source.source)
@@ -75,6 +77,7 @@ test.skipIf(process.env.SLIDEWELL_FINDER_DOM !== '1')('the real search uses the 
       await search('asteroid')
       await page.getByText('No matches in the cached subset. Connect to search the full library.').waitFor()
       await context.setOffline(false)
+      await page.unroute('**/api/**')
       await search('asteroid')
       await page.getByText('No matches in the available library.').waitFor()
       await search('lantern')
