@@ -25,10 +25,15 @@ import type { TalkUse } from '../preload/index'
 export type { TalkUse }
 export type UsageMap = Map<string, TalkUse[]>
 export interface ScanSummary { talks: number; references: number; images: number }
+export interface PoolCheckState {
+  poolKey: string
+  blocked?: { vault: string; folders: readonly string[] }
+}
 export type KeptReason = 'vault-unavailable' | 'read-failed' | 'db-refused' | 'superseded' | 'write-failed'
 export type ScanOutcome =
-  | { status: 'ok'; summary: ScanSummary }
-  | { status: 'kept'; reason: KeptReason; detail?: string }
+  | { status: 'ok'; summary: ScanSummary; poolKey: string }
+  | { status: 'unchanged' }
+  | { status: 'kept'; reason: KeptReason; detail?: string; poolState?: PoolCheckState }
 
 function dbPath(root: string): string {
   return join(root, 'well.db')
@@ -107,13 +112,15 @@ export function isVaultChangeRelevant(rel: string, event?: string): boolean {
 }
 
 /** Vault-relative talk outlines, or `ok: false` when any directory could not be read. */
-export function findTalkFiles(vaultRoot: string): { files: string[]; ok: boolean } {
+export function findTalkFiles(vaultRoot: string):
+  | { files: string[]; ok: true }
+  | { files: string[]; ok: false; unreadableFolders: string[] } {
   const out: string[] = []
-  let ok = true
+  const unreadableFolders: string[] = []
   const walk = (rel: string, depth: number): void => {
     if (depth > 6) return
     let entries
-    try { entries = readdirSync(join(vaultRoot, rel), { withFileTypes: true }) } catch { ok = false; return }
+    try { entries = readdirSync(join(vaultRoot, rel), { withFileTypes: true }) } catch { unreadableFolders.push(rel); return }
     for (const e of entries) {
       if (e.name.startsWith('.')) continue
       const r = rel ? join(rel, e.name) : e.name
@@ -122,7 +129,20 @@ export function findTalkFiles(vaultRoot: string): { files: string[]; ok: boolean
     }
   }
   walk('', 0)
-  return { files: out.sort(), ok }
+  const files = out.sort()
+  return unreadableFolders.length ? { files, ok: false, unreadableFolders } : { files, ok: true }
+}
+
+function folderStillUnreadable(vault: string, rel: string): boolean {
+  const path = join(vault, rel)
+  try {
+    if (realpathSync(path) !== path) return false // a replaced directory needs a fresh walk
+    readdirSync(path, { withFileTypes: true })
+    return false
+  } catch (e) {
+    const code = (e as NodeJS.ErrnoException).code
+    return code !== 'ENOENT' && code !== 'ENOTDIR'
+  }
 }
 
 /** The ids in the vault's pool, or null when the pool exists but could not be read. */
@@ -149,18 +169,33 @@ export function readPool(vault: string): Set<string> | null {
 
 /**
  * Read every talk and replace the usage snapshot in one transaction. Read-only on the vault.
+ * A recovery check skips an unchanged published pool. If a walk failed, it retries just the
+ * unreadable folders before walking the vault again.
  * `isCurrent` lets the caller drop a result whose vault is no longer the current one; it is asked
  * again immediately before the write.
  */
-export async function scanTalkUsage(root: string, vaultRoot: string, isCurrent: () => boolean = () => true): Promise<ScanOutcome> {
+export async function scanTalkUsage(
+  root: string, vaultRoot: string, isCurrent: () => boolean = () => true, knownPool?: PoolCheckState
+): Promise<ScanOutcome> {
   const vault = real(vaultRoot)
   let isDir = false
   try { isDir = Boolean(vault) && statSync(vault!).isDirectory() } catch { /* raced away */ }
   if (!vault || !isDir) return { status: 'kept', reason: 'vault-unavailable' }
-  const found = findTalkFiles(vault)
-  if (!found.ok) return { status: 'kept', reason: 'read-failed', detail: 'a folder in the vault could not be read' }
   const pool = readPool(vault)
   if (!pool) return { status: 'kept', reason: 'read-failed', detail: 'the image pool could not be read' }
+  const poolKey = [...pool].sort().join(',')
+  const blocked = knownPool?.blocked
+  const stillBlocked = blocked?.vault === vault && blocked.folders.every((rel) => folderStillUnreadable(vault, rel))
+  if (poolKey === knownPool?.poolKey && (!blocked || stillBlocked)) return { status: 'unchanged' }
+  const found = stillBlocked
+    ? { ok: false as const, unreadableFolders: blocked.folders }
+    : findTalkFiles(vault)
+  if (!found.ok) {
+    return {
+      status: 'kept', reason: 'read-failed', detail: 'a folder in the vault could not be read',
+      poolState: { poolKey, blocked: { vault, folders: found.unreadableFolders } }
+    }
+  }
   const rows: Array<[string, string, string, number]> = []
   const images = new Set<string>()
   for (const rel of found.files) {
@@ -191,7 +226,7 @@ export async function scanTalkUsage(root: string, vaultRoot: string, isCurrent: 
   } catch (e) {
     return { status: 'kept', reason: 'write-failed', detail: e instanceof Error ? e.message : String(e) }
   }
-  return { status: 'ok', summary: { talks: found.files.length, references: rows.length, images: images.size } }
+  return { status: 'ok', poolKey, summary: { talks: found.files.length, references: rows.length, images: images.size } }
 }
 
 /** Group table rows by image; one entry per talk (its earliest slide), talks in title order. */

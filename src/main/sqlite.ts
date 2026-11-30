@@ -4,7 +4,7 @@
  * (numbers verified finite; strings single-quote-escaped) so user input is data, never syntax.
  */
 import { execFile } from 'node:child_process'
-import { existsSync } from 'node:fs'
+import { closeSync, constants, existsSync, lstatSync, openSync } from 'node:fs'
 
 export function sqlite3Bin(): string {
   return existsSync('/usr/bin/sqlite3') ? '/usr/bin/sqlite3' : 'sqlite3'
@@ -66,6 +66,19 @@ export async function run(dbPath: string, sql: string, params: Array<string | nu
   await exec([dbPath], script, timeoutMs)
 }
 
+function ensureScriptDatabase(dbPath: string): void {
+  // Some sqlite3 versions refuse to create a missing file with -nofollow.
+  let fd: number
+  try {
+    fd = openSync(dbPath, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW)
+  } catch (e) {
+    if ((e as NodeJS.ErrnoException).code !== 'EEXIST') throw e
+    if (!lstatSync(dbPath).isFile()) throw new Error(`SQLite database path is not a regular file: ${dbPath}`)
+    return
+  }
+  closeSync(fd)
+}
+
 /**
  * Execute a complete script exactly as written: no `?` placeholder substitution, so `?` inside the
  * script's own string literals stays data. The caller quotes every value itself (see `sqlString`).
@@ -74,6 +87,7 @@ export async function run(dbPath: string, sql: string, params: Array<string | nu
  * created at its target) and -safe (no ATTACH, no file-writing or shell dot-commands).
  */
 export async function runScript(dbPath: string, script: string, timeoutMs = 8000): Promise<void> {
+  ensureScriptDatabase(dbPath)
   await exec(['-bail', '-nofollow', '-safe', dbPath], `.timeout 4000\n${script}\n`, timeoutMs)
 }
 
