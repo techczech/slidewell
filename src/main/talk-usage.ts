@@ -42,9 +42,13 @@ function dbPath(root: string): string {
 const real = (p: string): string | null => {
   try { return realpathSync(p) } catch { return null }
 }
+function resolveVault(root: string): string | null {
+  const vault = real(root)
+  try { return vault && statSync(vault).isDirectory() ? vault : null } catch { return null }
+}
 const inside = (child: string, parent: string): boolean => child === parent || child.startsWith(parent.endsWith(sep) ? parent : parent + sep)
 
-export type WellDbCheck = { ok: true; file: string } | { ok: false; reason: string }
+export type WellDbCheck = { ok: true; file: string; vault: string } | { ok: false; reason: string; vaultUnavailable?: true }
 
 /**
  * The one containment check for every writable open of well.db on the talk-usage path. Returns the
@@ -55,8 +59,8 @@ export type WellDbCheck = { ok: true; file: string } | { ok: false; reason: stri
  *  - the real well folder is neither the real vault root nor inside it.
  */
 export function checkWellDb(wellRoot: string, vaultRoot: string): WellDbCheck {
-  const v = real(vaultRoot)
-  if (!v) return { ok: false, reason: 'the vault folder could not be resolved' }
+  const v = resolveVault(vaultRoot)
+  if (!v) return { ok: false, reason: 'the vault folder could not be resolved', vaultUnavailable: true }
   const w = real(wellRoot)
   if (!w) return { ok: false, reason: 'the well folder could not be resolved' }
   if (inside(w, v)) return { ok: false, reason: 'the well folder is inside the vault' }
@@ -69,7 +73,7 @@ export function checkWellDb(wellRoot: string, vaultRoot: string): WellDbCheck {
   } catch (e) {
     if ((e as NodeJS.ErrnoException).code !== 'ENOENT') return { ok: false, reason: 'well.db could not be checked' }
   }
-  return { ok: true, file }
+  return { ok: true, file, vault: v }
 }
 
 // Contract for every reader of these tables (SlideWell's loadUsage, and TalkWeaver later): the rows
@@ -177,10 +181,8 @@ export function readPool(vault: string): Set<string> | null {
 export async function scanTalkUsage(
   root: string, vaultRoot: string, isCurrent: () => boolean = () => true, knownPool?: PoolCheckState
 ): Promise<ScanOutcome> {
-  const vault = real(vaultRoot)
-  let isDir = false
-  try { isDir = Boolean(vault) && statSync(vault!).isDirectory() } catch { /* raced away */ }
-  if (!vault || !isDir) return { status: 'kept', reason: 'vault-unavailable' }
+  const vault = resolveVault(vaultRoot)
+  if (!vault) return { status: 'kept', reason: 'vault-unavailable' }
   const pool = readPool(vault)
   if (!pool) return { status: 'kept', reason: 'read-failed', detail: 'the image pool could not be read' }
   const poolKey = [...pool].sort().join(',')
