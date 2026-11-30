@@ -49,6 +49,8 @@ test.skipIf(process.env.SLIDEWELL_FINDER_DOM !== '1')('the finder keeps only che
         const base = { ...live, libraryId: 'eviction-fixture', itemId: 'a' }
         const evictionLibrary = { ...library, libraryId: base.libraryId }
         const tied = [base, { ...base, itemId: 'b' }]
+        // Isolate the equal-age pair after checking reload and partitioning.
+        await previewCatalogue({ budget: 0 }).remember(evictionLibrary, [])
         await cache.remember(evictionLibrary, tied, first.cachedAt + 1)
         const budget = Math.max(...(await cache.list(evictionLibrary.libraryId)).map((row) => row.bytes))
         const small = previewCatalogue({ budget })
