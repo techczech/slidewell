@@ -149,12 +149,13 @@ export function createTalkUsageService(deps: TalkUsageDeps): TalkUsageService {
     } else if (outcome.reason === 'superseded') {
       return
     } else {
-      // Missing vaults and unavailable pools have no membership to cache. When they return,
-      // retry the scan even if the pool matches the last published snapshot.
+      // A missing vault or unavailable pool clears retry state, so its return forces a new scan.
       a.poolState = outcome.poolState
       const failure = `${outcome.reason}${outcome.detail ? ` (${outcome.detail})` : ''}`
-      if (failure !== a.failure) {
-        a.failure = failure
+      // SQLite diagnostics can vary across retries of the same failure.
+      const failureKey = outcome.reason === 'write-failed' ? outcome.reason : failure
+      if (failureKey !== a.failure) {
+        a.failure = failureKey
         log(`talk usage kept as it was: ${failure}`)
       } else if (checkPool) {
         return
