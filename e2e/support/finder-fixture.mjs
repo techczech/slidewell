@@ -11,6 +11,8 @@ const LINK_WELL = 'a10000000004'
 const BIN_WELL = 'a10000000005'
 export const SHOWN_SLIDE = 'slide:fixture-deck-1#1'
 export const OTHER_SLIDE = 'slide:fixture-deck-2#1'
+export const SECOND_OTHER_SLIDE = 'slide:fixture-deck-2#2'
+export const UNINDEXED_SLIDE = 'slide:fixture-deck-1#2'
 export const OUT_OF_SCOPE_SLIDE = 'slide:fixture-deck-3#1'
 
 export async function makeFinderFixture(root) {
@@ -68,4 +70,52 @@ export async function makeFinderFixture(root) {
       }
     }
   }
+}
+
+export function finderVector(score, dimensions) {
+  const buffer = Buffer.alloc(dimensions * 4)
+  buffer.writeFloatLE(score, 0)
+  buffer.writeFloatLE(Math.sqrt(1 - score ** 2), 4)
+  return buffer
+}
+
+export function seedFinderVectors(scope, dimensions, { leaveSeedUnindexed = false } = {}) {
+  const storePath = join(scope.wellRoot, 'picture-search.db')
+  const vector = (score) => finderVector(score, dimensions)
+  const wellId = `well:${SHOWN_WELL}`
+  const db = new DatabaseSync(storePath)
+  try {
+    db.exec(`PRAGMA journal_mode=WAL;
+      CREATE TABLE meta(key TEXT PRIMARY KEY, value TEXT NOT NULL);
+      CREATE TABLE vectors(id TEXT PRIMARY KEY, kind TEXT NOT NULL,
+        presentation_id TEXT, slide_order INTEGER, well_id TEXT, path TEXT NOT NULL,
+        file_size INTEGER NOT NULL, file_mtime_ms INTEGER NOT NULL, embedded_at TEXT NOT NULL,
+        vector BLOB NOT NULL);
+      BEGIN`)
+    db.prepare('INSERT INTO meta VALUES (?, ?)').run('slide_archive_root', scope.archiveRoot)
+    const add = db.prepare("INSERT INTO vectors VALUES (?, ?, NULL, NULL, NULL, '', 0, 0, '', ?)")
+    add.run(SHOWN_SLIDE, 'slide', vector(1))
+    if (!leaveSeedUnindexed) add.run(UNINDEXED_SLIDE, 'slide', vector(1))
+    add.run(OUT_OF_SCOPE_SLIDE, 'slide', vector(1))
+    add.run(`well:${HIDDEN_WELL}`, 'well-image', vector(1))
+    add.run('well:f00000000001', 'well-image', vector(1))
+    // Equal scores across kinds must retain the original scan order.
+    add.run(wellId, 'well-image', vector(0.8))
+    add.run(OTHER_SLIDE, 'slide', vector(0.8))
+    add.run(SECOND_OTHER_SLIDE, 'slide', vector(0.6))
+    const low = vector(0.1)
+    const high = vector(1)
+    for (let deck = 0; deck < 360; deck++) {
+      const id = `invented-${deck}`
+      if (deck < 359) scope.presentations.push(id)
+      for (let order = 1; order <= 100; order++) {
+        add.run(`slide:${id}#${order}`, 'slide', deck < 359 ? low : high)
+      }
+    }
+    for (let i = 0; i < 6300; i++) add.run(`triage:invented-${i}`, 'triage', high)
+    db.exec('COMMIT')
+  } finally {
+    db.close()
+  }
+  return storePath
 }

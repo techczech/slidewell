@@ -1,10 +1,12 @@
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
-import { accessSync, constants, mkdirSync, realpathSync, statSync } from 'node:fs'
+import { createHash } from 'node:crypto'
+import { accessSync, constants, createReadStream, existsSync, mkdirSync, realpathSync, statSync } from 'node:fs'
 import { dirname, join, resolve } from 'node:path'
 
-const [binary, scratch, port] = process.argv.slice(2)
-assert(binary && scratch && port, 'Usage: node e2e/air-finder-packaged.mjs <executable> <fresh scratch path> <test browser port>')
+const [binary, scratch, port, flag, modelPath, ...extra] = process.argv.slice(2)
+assert(binary && scratch && port && !extra.length && (!flag || (flag === '--related' && modelPath)),
+  'Usage: node e2e/air-finder-packaged.mjs <executable> <fresh scratch path> <test browser port> [--related <verified model cache>]')
 const browserPort = Number(port)
 assert(Number.isInteger(browserPort) && browserPort >= 1024 && browserPort <= 65535 && browserPort !== 8870,
   'Specify a test browser port distinct from the Air finder port')
@@ -29,4 +31,107 @@ mkdirSync(resolve(scratch), { mode: 0o700 })
 const root = realpathSync(scratch)
 process.env.SLIDEWELL_E2E_EXECUTABLE = executable
 const { runFinderJourney } = await import('./air-finder.mjs')
-await runFinderJourney({ root, browserPort, executable })
+if (flag === '--related') {
+  const { MODEL_DIM } = await import('../src/main/picture-search/model-manifest.ts')
+  const { copyCachedPictureModel, readVerifiedPictureModel } = await import('./support/cached-picture-model.mjs')
+  const { finish } = await import('./support/result.mjs')
+  const model = readVerifiedPictureModel(modelPath)
+  const fixture = await import('./support/finder-fixture.mjs')
+  await runFinderJourney({
+    root, browserPort, executable,
+    prepareRelated({ scope, profile }) {
+      copyCachedPictureModel(model, profile)
+      const indexPath = fixture.seedFinderVectors(scope, MODEL_DIM, { leaveSeedUnindexed: true })
+      return (journey) => checkPackagedRelated(journey, indexPath, fixture)
+    }
+  })
+  finish(null)
+} else {
+  await runFinderJourney({ root, browserPort, executable })
+}
+
+async function indexHashes(file) {
+  const hashes = []
+  for (const path of [file, file + '-wal']) {
+    if (!existsSync(path)) {
+      hashes.push(null)
+      continue
+    }
+    const hash = createHash('sha256')
+    for await (const bytes of createReadStream(path)) hash.update(bytes)
+    hashes.push(hash.digest('hex'))
+  }
+  return hashes
+}
+
+async function checkPackagedRelated({ app, local, words, coastal }, indexPath, fixture) {
+  const { OTHER_SLIDE, SECOND_OTHER_SLIDE, SHOWN_SLIDE, SHOWN_WELL, UNINDEXED_SLIDE } = fixture
+  const wellId = `well:${SHOWN_WELL}`
+  const relatedPath = (item) => `/api/related/${item.ref}`
+  const seed = words.find(({ itemId }) => itemId === SHOWN_SLIDE)
+  const unindexed = coastal.find(({ itemId }) => itemId === UNINDEXED_SLIDE)
+  const window = await app.firstWindow()
+  await window.waitForFunction(async () => (await globalThis.sw?.picture.status())?.index.phase === 'paused')
+  const before = await indexHashes(indexPath)
+
+  await app.evaluate(({ app, BrowserWindow }) => {
+    const stamp = () => performance.timeOrigin + performance.now()
+    const { Worker } = process.getBuiltinModule('node:worker_threads')
+    const post = Worker.prototype.postMessage
+    const probe = {
+      started: null, replied: null, threadId: null, extraWindows: 0,
+      embedderOpen: BrowserWindow.getAllWindows().some((window) => window.webContents.getURL().startsWith('swembed:'))
+    }
+    let dispatched
+    probe.dispatched = new Promise((resolve) => { dispatched = resolve })
+    const countWindow = () => { probe.extraWindows++ }
+    app.on('browser-window-created', countWindow)
+    Worker.prototype.postMessage = function (message, ...args) {
+      if (message?.imageId && probe.started === null) {
+        probe.started = stamp()
+        probe.threadId = this.threadId
+        this.prependOnceListener('message', () => { probe.replied = stamp() })
+        dispatched()
+      }
+      return post.call(this, message, ...args)
+    }
+    probe.restore = () => {
+      Worker.prototype.postMessage = post
+      app.off('browser-window-created', countWindow)
+    }
+    globalThis.packagedRelatedProbe = probe
+  })
+
+  try {
+    const ranked = local(relatedPath(seed))
+    await Promise.race([
+      app.evaluate(() => globalThis.packagedRelatedProbe.dispatched),
+      ranked.then(() => { throw new Error('Related completed before the worker dispatch was observed') })
+    ])
+    const concurrentWords = await local('/api/search?mode=words&q=lantern')
+    const wordsFinished = performance.timeOrigin + performance.now()
+    assert.equal(concurrentWords.response.statusCode, 200)
+    assert.deepEqual(JSON.parse(concurrentWords.bytes).items.map(({ itemId }) => itemId), [SHOWN_SLIDE, OTHER_SLIDE, wellId])
+
+    const result = await ranked
+    assert.equal(result.response.statusCode, 200, result.bytes.toString())
+    const rankedIds = JSON.parse(result.bytes).items.map(({ itemId }) => itemId)
+    assert.deepEqual(rankedIds, [wellId, OTHER_SLIDE, SECOND_OTHER_SLIDE])
+    const refusal = await local(relatedPath(unindexed))
+    assert.equal(refusal.response.statusCode, 404)
+    assert.deepEqual(JSON.parse(refusal.bytes), { error: 'This item has no picture index entry yet' })
+    const { started, replied, threadId, extraWindows, embedderOpen } = await app.evaluate(() => {
+      const { started, replied, threadId, extraWindows, embedderOpen } = globalThis.packagedRelatedProbe
+      return { started, replied, threadId, extraWindows, embedderOpen }
+    })
+    assert(threadId > 0 && started <= wordsFinished && wordsFinished <= replied,
+      'Words must finish while the real Related worker is ranking')
+    assert(!embedderOpen && extraWindows === 0, 'Related must use stored vectors without starting an embedder window')
+    assert.deepEqual(await indexHashes(indexPath), before, 'Related changed the picture index or its WAL')
+    console.log('PASS: packaged Related order, concurrent Words, unindexed seed, unchanged index and no inference', {
+      rankedIds, relatedWorkerMs: Math.round(replied - started), wordsFinishedMs: Math.round(wordsFinished - started), threadId
+    })
+  } finally {
+    await app.evaluate(() => globalThis.packagedRelatedProbe.restore())
+  }
+}
