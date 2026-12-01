@@ -1,10 +1,11 @@
 import { afterAll, expect, it } from 'vitest'
-import { existsSync, mkdirSync, mkdtempSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { query, runScript } from '../src/main/sqlite'
 
-const scratch = mkdtempSync(join(tmpdir(), 'sw-db-'))
+// macOS's temp path may pass through /var, which sqlite3 -nofollow refuses.
+const scratch = realpathSync(mkdtempSync(join(tmpdir(), 'sw-db-')))
 afterAll(() => rmSync(scratch, { recursive: true, force: true }))
 
 it('initialises a new SQLite database with the guarded CLI', async () => {
