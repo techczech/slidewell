@@ -35,7 +35,7 @@ export interface TalkUsageService {
   sync(): Promise<void>
   /** Rescan the current vault (coalesced with a rescan already waiting). */
   refresh(): Promise<void>
-  /** Check pool membership once a minute and when the main window regains focus. */
+  /** Check for a waiting vault or changes in pool membership on the minute and on focus. */
   startRecovery(onFocus: (check: () => void) => () => void): () => void
   /** Resolves once the queue is empty. */
   idle(): Promise<void>
@@ -66,6 +66,7 @@ export function createTalkUsageService(deps: TalkUsageDeps): TalkUsageService {
   const log = deps.log ?? ((m: string) => console.warn(m))
   let usage: UsageMap = new Map()
   let active: Active | null = null
+  let waitingForVault: string | null = null
   let closed = false
   const pending: Task[] = []
   // `running` is set and cleared synchronously inside the pump, so a request made from a finished
@@ -101,18 +102,29 @@ export function createTalkUsageService(deps: TalkUsageDeps): TalkUsageService {
 
   const keyOf = (well: string, vault: string | null): string => (vault ? `${well}\n${vault}` : '')
 
-  async function doSync(): Promise<void> {
+  async function doSync(recovering = false): Promise<void> {
     if (closed) return
     const well = deps.wellRoot()
     const vault = deps.vaultRoot()
     const key = keyOf(well, vault)
+    const wasWaiting = waitingForVault === key
+    if (recovering && !wasWaiting) return
     if (active && active.key === key) return
+    waitingForVault = null
     active?.watch.close()
     active = null
     usage = new Map()
     if (!vault) { deps.notify({ ok: true, reason: '' }); return }
     const db = checkWellDb(well, vault)
     if (!db.ok) {
+      if (db.vaultUnavailable) {
+        waitingForVault = key
+        if (!wasWaiting) {
+          log(`talk usage is waiting for its vault: ${db.reason}`)
+          deps.notify({ ok: false, reason: 'vault-unavailable' })
+        }
+        return
+      }
       log(`talk usage is off for this vault: ${db.reason}`)
       deps.notify({ ok: false, reason: 'db-refused' })
       return
@@ -121,6 +133,13 @@ export function createTalkUsageService(deps: TalkUsageDeps): TalkUsageService {
     try { loaded = await load(well, vault) } catch { loaded = new Map() }
     // overtaken while loading: install nothing, publish nothing; a fresh switch reads the new config
     if (closed || keyOf(deps.wellRoot(), deps.vaultRoot()) !== key) { void enqueue('sync'); return }
+    // A mount or database can be replaced at the same path while SQLite is reading.
+    const checked = checkWellDb(well, vault)
+    if (!checked.ok || checked.vault !== db.vault || checked.file !== db.file ||
+      checked.vaultIdentity !== db.vaultIdentity || checked.fileIdentity !== db.fileIdentity) {
+      void enqueue('sync')
+      return
+    }
     usage = loaded
     let live = true
     const inner = (deps.watch ?? watchVault)(vault, () => { if (live) void enqueue('scan') })
@@ -131,7 +150,11 @@ export function createTalkUsageService(deps: TalkUsageDeps): TalkUsageService {
 
   async function doScan(checkPool: boolean): Promise<void> {
     const a = active
-    if (closed || !a) return
+    if (closed) return
+    if (!a) {
+      if (waitingForVault !== null) await doSync(true)
+      return
+    }
     const isCurrent = (): boolean => !closed && active === a && keyOf(deps.wellRoot(), deps.vaultRoot()) === a.key
     if (!isCurrent()) return
     const outcome = await scan(a.well, a.vault, isCurrent, checkPool ? a.poolState : undefined)
