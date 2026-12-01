@@ -246,6 +246,7 @@ describe('vault pool recovery through Used in talks search', () => {
       svc, notes, log, focus, well, vault, outline, poolImage: join(pool, filename),
       add: () => writeFileSync(join(pool, filename), image),
       emitRename: () => emit('rename', `_assets/${filename}`),
+      emitOutlineChange: () => emit('change', use.relPath),
       search: () => handlers.get('archive:search')!({} as Electron.IpcMainInvokeEvent, '', { from: 'talks' })
     }
   }
@@ -334,6 +335,57 @@ describe('vault pool recovery through Used in talks search', () => {
     await vi.advanceTimersByTimeAsync(60_000)
     await svc.idle()
   }
+
+  it('rechecks a denied outline without reading healthy files until recovery or a forced scan', async () => {
+    vi.useFakeTimers()
+    const f = await fixture()
+    const healthy = join(f.vault, 'healthy')
+    mkdirSync(healthy)
+    const other = join(healthy, 'other-outline.md')
+    writeFileSync(other, '# Another invented talk')
+    const stop = f.svc.startRecovery(() => () => undefined)
+    try {
+      f.add()
+      await f.svc.refresh()
+      expect(f.svc.usage().get(id)).toEqual([use])
+      writeFileSync(f.outline, '---\ntitle: Repaired talk\nauto_title_slide: false\n---\n\n### One\n![](assets/img-aaaaaaa.png)\n')
+      read.mockImplementation((path) => {
+        if (path === f.outline) throw Object.assign(new Error('Fixture denies this outline'), { code: 'EACCES' })
+      })
+
+      read.mockClear()
+      await f.svc.refresh()
+      expect(read).toHaveBeenCalledWith(other)
+      expect(f.svc.usage().get(id)).toEqual([use])
+      expect((await loadUsage(f.well, f.vault)).get(id)).toEqual([use])
+
+      read.mockClear()
+      list.mockClear()
+      await nextMinute(f.svc)
+      await nextMinute(f.svc)
+      expect(read.mock.calls.filter(([path]) => path === f.outline)).toHaveLength(2)
+      expect(read).not.toHaveBeenCalledWith(other)
+      expect(list).not.toHaveBeenCalledWith(f.vault)
+      expect(list).not.toHaveBeenCalledWith(healthy)
+      expect(f.log).toHaveBeenCalledExactlyOnceWith(expect.stringContaining('a talk could not be read'))
+
+      f.emitOutlineChange()
+      await vi.advanceTimersByTimeAsync(4000)
+      await f.svc.idle()
+      expect(read).toHaveBeenCalledWith(other)
+      expect(f.svc.usage().get(id)).toEqual([use])
+
+      read.mockReset()
+      await nextMinute(f.svc)
+      expect(f.svc.usage().get(id)).toEqual([{ ...use, title: 'Repaired talk' }])
+      expect(await f.search()).toMatchObject([{ representative: { talkUses: [{ title: 'Repaired talk' }] } }])
+    } finally {
+      read.mockReset()
+      stop()
+      f.svc.close()
+      vi.useRealTimers()
+    }
+  })
 
   it('probes an unreadable folder without walking the vault again, then refreshes when it recovers', async () => {
     vi.useFakeTimers()

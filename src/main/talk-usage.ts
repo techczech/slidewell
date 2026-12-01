@@ -25,9 +25,10 @@ import type { TalkUse } from '../preload/index'
 export type { TalkUse }
 export type UsageMap = Map<string, TalkUse[]>
 export interface ScanSummary { talks: number; references: number; images: number }
+type BlockedRead = { vault: string } & ({ folders: readonly string[] } | { outline: string })
 export interface PoolCheckState {
   poolKey: string
-  blocked?: { vault: string; folders: readonly string[] }
+  blocked?: BlockedRead
 }
 export type KeptReason = 'vault-unavailable' | 'read-failed' | 'db-refused' | 'superseded' | 'write-failed'
 export type ScanOutcome =
@@ -145,6 +146,24 @@ function folderStillUnreadable(vault: string, rel: string): boolean {
   }
 }
 
+function outlineStillUnreadable(vault: string, rel: string): boolean {
+  const path = join(vault, rel)
+  try {
+    // A replacement with a link or non-file must be reconsidered by the regular walk.
+    if (realpathSync(path) !== path || !lstatSync(path).isFile()) return false
+    readFileSync(path, 'utf8')
+    return false
+  } catch (e) {
+    const code = (e as NodeJS.ErrnoException).code
+    return code !== 'ENOENT' && code !== 'ENOTDIR' && code !== 'ELOOP'
+  }
+}
+
+function blockedRead(poolKey: string, blocked: BlockedRead): ScanOutcome {
+  const detail = 'folders' in blocked ? 'a folder in the vault could not be read' : 'a talk could not be read'
+  return { status: 'kept', reason: 'read-failed', detail, poolState: { poolKey, blocked } }
+}
+
 /** The ids in the vault's pool, or null when the pool exists but could not be read. */
 export function readPool(vault: string): Set<string> | null {
   const dir = join(vault, '_assets')
@@ -169,8 +188,8 @@ export function readPool(vault: string): Set<string> | null {
 
 /**
  * Read every talk and replace the usage snapshot in one transaction. Read-only on the vault.
- * A recovery check skips an unchanged published pool. If a walk failed, it retries just the
- * unreadable folders before walking the vault again.
+ * A recovery check skips an unchanged published pool. After a read failure, it probes only
+ * the blocked folders or outline before doing a fresh walk.
  * `isCurrent` lets the caller drop a result whose vault is no longer the current one; it is asked
  * again immediately before the write.
  */
@@ -185,22 +204,20 @@ export async function scanTalkUsage(
   if (!pool) return { status: 'kept', reason: 'read-failed', detail: 'the image pool could not be read' }
   const poolKey = [...pool].sort().join(',')
   const blocked = knownPool?.blocked
-  const stillBlocked = blocked?.vault === vault && blocked.folders.every((rel) => folderStillUnreadable(vault, rel))
-  if (poolKey === knownPool?.poolKey && (!blocked || stillBlocked)) return { status: 'unchanged' }
-  const found = stillBlocked
-    ? { ok: false as const, unreadableFolders: blocked.folders }
-    : findTalkFiles(vault)
-  if (!found.ok) {
-    return {
-      status: 'kept', reason: 'read-failed', detail: 'a folder in the vault could not be read',
-      poolState: { poolKey, blocked: { vault, folders: found.unreadableFolders } }
-    }
+  if (blocked?.vault === vault) {
+    const stillBlocked = 'folders' in blocked
+      ? blocked.folders.every((rel) => folderStillUnreadable(vault, rel))
+      : outlineStillUnreadable(vault, blocked.outline)
+    if (stillBlocked) return poolKey === knownPool?.poolKey ? { status: 'unchanged' } : blockedRead(poolKey, blocked)
   }
+  if (!blocked && poolKey === knownPool?.poolKey) return { status: 'unchanged' }
+  const found = findTalkFiles(vault)
+  if (!found.ok) return blockedRead(poolKey, { vault, folders: found.unreadableFolders })
   const rows: Array<[string, string, string, number]> = []
   const images = new Set<string>()
   for (const rel of found.files) {
     let text: string
-    try { text = readFileSync(join(vault, rel), 'utf8') } catch { return { status: 'kept', reason: 'read-failed', detail: 'a talk could not be read' } }
+    try { text = readFileSync(join(vault, rel), 'utf8') } catch { return blockedRead(poolKey, { vault, outline: rel }) }
     // a talk's own assets/ copy counts as the pool image, but only when that image is in the pool
     const { title, refs } = extractTalkRefs(text, { pool })
     const t = title || basename(rel).replace(/-outline\.md$/i, '').replace(/-/g, ' ')
