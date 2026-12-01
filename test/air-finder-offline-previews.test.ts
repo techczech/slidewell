@@ -1,3 +1,5 @@
+import { join } from 'node:path'
+import { DatabaseSync } from 'node:sqlite'
 import { chromium } from 'playwright'
 import { expect, test } from 'vitest'
 import { fixtureService } from './support/finder-service'
@@ -71,6 +73,57 @@ test.skipIf(process.env.SLIDEWELL_FINDER_DOM !== '1')('the finder keeps only che
       expect(result.item).not.toHaveProperty('ref')
       expect(result.previewSize).toBeLessThan(64 * 1024)
       expect(result.keys.sort()).toEqual(['bytes', 'cachedAt', 'item', 'key', 'preview', 'used'])
+    } finally {
+      await browser.close()
+    }
+  } finally {
+    await host.close()
+  }
+}, 60_000)
+
+test.skipIf(process.env.SLIDEWELL_FINDER_DOM !== '1')('a kept preview follows the selected slide revision across catalogue writes', async () => {
+  const host = await fixtureService()
+  try {
+    const browser = await chromium.launch({ headless: true })
+    try {
+      const page = await browser.newPage()
+      await useFinderModules(page)
+      await page.goto(host.base)
+      const snapshot = (fetchPreview = false) => page.evaluate(async (initial) => {
+        const { previewCatalogue } = await window.importFinderAsset('/finder-preview-catalogue.js')
+        const { localWords } = await window.importFinderAsset('/finder-local-words.js')
+        const cache = previewCatalogue()
+        const library = await (await fetch('/api/library')).json()
+        const { items } = await (await fetch('/api/search?mode=words&q=lantern')).json()
+        const item = items.find((entry) => entry.itemId === 'slide:fixture-deck-1#1')
+        await cache.remember(library, [item])
+        if (initial) await cache.preview(item)
+        const [row] = await localWords(library.libraryId, '"lantern survey 1 1"')
+        return { revision: item.sourceRevision, generation: item.indexGeneration, previewBytes: row.preview?.size ?? 0 }
+      }, fetchPreview)
+      const revise = (hash: string) => {
+        const db = new DatabaseSync(join(host.fixture.scope.archiveRoot, 'registry', 'slides.db'))
+        try {
+          db.exec('BEGIN')
+          const next = hash + '-changed'
+          db.prepare('UPDATE slides SET content_hash = ? WHERE content_hash = ?').run(next, hash)
+          db.prepare('UPDATE slide_locations SET content_hash = ? WHERE content_hash = ?').run(next, hash)
+          db.exec('COMMIT')
+        } finally {
+          db.close()
+        }
+      }
+      const first = await snapshot(true)
+      expect(first.previewBytes).toBeGreaterThan(0)
+      revise('fixture-deck-2-1')
+      const other = await snapshot()
+      expect(other.generation).not.toBe(first.generation)
+      expect(other.revision).toBe(first.revision)
+      expect(other.previewBytes).toBe(first.previewBytes)
+      revise('fixture-deck-1-1')
+      const changed = await snapshot()
+      expect(changed.revision).not.toBe(first.revision)
+      expect(changed.previewBytes).toBe(0)
     } finally {
       await browser.close()
     }

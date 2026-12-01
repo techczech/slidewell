@@ -60,8 +60,7 @@ export function previewCatalogue({ budget = PREVIEW_BUDGET } = {}) {
           const key = keyFor(source)
           const previous = await result(entries.get(key))
           if (previous && previous.cachedAt > cachedAt) continue
-          const same = previous?.item.sourceRevision === source.sourceRevision &&
-            previous.item.indexGeneration === source.indexGeneration
+          const same = previous?.item.sourceRevision === source.sourceRevision
           await put({ key, item: source, cachedAt, used: cachedAt, preview: same ? previous.preview : undefined }, previous)
         }
       })
@@ -78,8 +77,7 @@ export function previewCatalogue({ budget = PREVIEW_BUDGET } = {}) {
       await write(async (entries, put) => {
         signal?.throwIfAborted()
         const previous = await result(entries.get(keyFor(item)))
-        if (previous?.item.sourceRevision === item.sourceRevision &&
-            previous.item.indexGeneration === item.indexGeneration) {
+        if (previous?.item.sourceRevision === item.sourceRevision) {
           await put({ ...previous, preview, used: Date.now() }, previous)
         }
       }).catch(() => {}) // A full/disabled local store must not block the live preview.
