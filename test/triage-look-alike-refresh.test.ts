@@ -3,7 +3,8 @@ import { join } from 'node:path'
 import sharp from 'sharp'
 import { expect, it } from 'vitest'
 import {
-  importSelectedTriage, listTriage, listTriageLookAlikes, recordTriageKeeper, scanTriageSource, triageCounts
+  importSelectedTriage, listTriage, listTriageLookAlikes, recordTriageKeeper, scanTriageSource,
+  setTriageDecision, triageCounts
 } from '../src/main/triage'
 import { searchWell } from '../src/main/well'
 import { triageLookAlikeFixture } from './triage-look-alike-fixture'
@@ -50,35 +51,45 @@ it('keeps the recorded Triage states across a scan and imports only the chosen k
   expect(await inState('selected')).toEqual(['base.png'])
   expect(await inState('undecided')).toEqual(['annotated.png'])
   expect(await triageCounts(f.root)).toEqual({ undecided: 1, selected: 1, included: 0, excluded: 0, total: 2 })
+  expect(decisions()).toMatchObject([{ hash: base.hash, state: 'selected', well_id: null }])
+
+  expect(await setTriageDecision(archive, f.root, captures, annotated.hash, 'exclude')).toEqual({ state: 'excluded' })
   const prior = decisions()
-  expect(prior).toMatchObject([{ hash: base.hash, state: 'selected', well_id: null }])
+  const excluded = prior.find((row) => row.hash === annotated.hash)
+  expect(excluded).toMatchObject({ state: 'excluded', well_id: null })
   const [beforeRefresh] = groups()
+  expect(beforeRefresh.members.map((r) => r.filename)).toEqual(['base.png', 'annotated.png'])
 
   await addCapture('retake.png', 65)
   expect(await scanTriageSource(archive, f.root, captures)).toMatchObject({ indexed: 1, total: 3 })
   const undecided = await listTriage(f.root, '', 'undecided', scope.sort)
-  expect(undecided.map((r) => r.filename)).toEqual(['annotated.png', 'retake.png'])
-  const [, retake] = undecided
+  expect(undecided.map((r) => r.filename)).toEqual(['retake.png'])
+  const [retake] = undecided
   f.imageVector(retake.hash, 4)
   f.imageVector(annotated.hash, 90)
   expect(groups().map((g) => g.members.map((r) => r.filename))).toEqual([['base.png', 'retake.png']])
   expect(recordTriageKeeper(f.root, scope, beforeRefresh.token, base.hash)).toEqual({ status: 'stale' })
-  expect(await inState('undecided')).toEqual(['annotated.png', 'retake.png'])
+  expect(await inState('undecided')).toEqual(['retake.png'])
+  expect(await inState('excluded')).toEqual(['annotated.png'])
   expect(decisions()).toEqual(prior)
 
   expect(recordTriageKeeper(f.root, scope, groups()[0].token, base.hash)).toEqual({ status: 'recorded' })
   expect(await inState('selected')).toEqual(['base.png'])
-  expect(await inState('undecided')).toEqual(['annotated.png', 'retake.png'])
-  expect(await triageCounts(f.root)).toEqual({ undecided: 2, selected: 1, included: 0, excluded: 0, total: 3 })
+  expect(await inState('undecided')).toEqual(['retake.png'])
+  expect(await triageCounts(f.root)).toEqual({ undecided: 1, selected: 1, included: 0, excluded: 1, total: 3 })
   expect(decisions()).toEqual(prior)
 
   expect(await importSelectedTriage(archive, f.root, captures)).toEqual({ imported: 1, skipped: 0, gated: 0 })
   expect(await inState('included')).toEqual(['base.png'])
-  expect(await inState('undecided')).toEqual(['annotated.png', 'retake.png'])
-  expect(await triageCounts(f.root)).toEqual({ undecided: 2, selected: 0, included: 1, excluded: 0, total: 3 })
-  const [kept] = decisions()
-  expect(decisions()).toMatchObject([{ hash: base.hash, state: 'included', well_id: expect.any(String) }])
-  expect(await searchWell(f.root, '')).toMatchObject([{ id: kept.well_id, source: 'screenshot' }])
+  expect(await inState('undecided')).toEqual(['retake.png'])
+  expect(await inState('excluded')).toEqual(['annotated.png'])
+  expect(await triageCounts(f.root)).toEqual({ undecided: 1, selected: 0, included: 1, excluded: 1, total: 3 })
+  const imported = decisions()
+  const kept = imported.find((row) => row.hash === base.hash)
+  expect(imported).toHaveLength(2)
+  expect(imported.find((row) => row.hash === annotated.hash)).toEqual(excluded)
+  expect(kept).toMatchObject({ state: 'included', well_id: expect.any(String) })
+  expect(await searchWell(f.root, '')).toMatchObject([{ id: kept?.well_id, source: 'screenshot' }])
   expect(readdirSync(join(f.root, 'images')).length).toBe(2) // one well copy and its sidecar
   expect(readdirSync(captures).sort()).toEqual([...originals.keys()].sort())
   for (const [filename, bytes] of originals) expect(readFileSync(join(captures, filename))).toEqual(bytes)
