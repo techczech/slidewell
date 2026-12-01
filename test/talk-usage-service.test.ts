@@ -7,9 +7,11 @@ import { install as installArchiveSearch } from '../src/main/archive-search-ipc'
 import type { AppHandle } from '../src/main/app-handle'
 import { run } from '../src/main/sqlite'
 import { ensureWell } from '../src/main/well'
-import { loadUsage, type ScanOutcome, type UsageMap } from '../src/main/talk-usage'
+import { loadUsage, scanTalkUsage, type ScanOutcome, type UsageMap } from '../src/main/talk-usage'
 
-const { nativeWatch, read, list } = vi.hoisted(() => ({ nativeWatch: vi.fn(), read: vi.fn(), list: vi.fn() }))
+const { nativeWatch, read, list, usageScript } = vi.hoisted(() => ({
+  nativeWatch: vi.fn(), read: vi.fn(), list: vi.fn(), usageScript: vi.fn<(file: string, script: string) => string | undefined>()
+}))
 vi.mock('electron', () => ({ clipboard: {}, nativeImage: {}, shell: {} }))
 vi.mock('node:fs', async (load) => {
   const actual = await load<typeof import('node:fs')>()
@@ -23,6 +25,14 @@ vi.mock('node:fs', async (load) => {
       read(args[0])
       return actual.readFileSync(...args)
     }
+  }
+})
+vi.mock('../src/main/sqlite', async (load) => {
+  const actual = await load<typeof import('../src/main/sqlite')>()
+  return {
+    ...actual,
+    runScript: (file: string, script: string, timeout: number) =>
+      actual.runScript(file, usageScript(file, script) ?? script, timeout)
   }
 })
 
@@ -60,6 +70,170 @@ function harness(over: Partial<TalkUsageDeps> = {}) {
 }
 
 describe('talk usage service: one queue for switches and scans', () => {
+  it('starts exactly one watcher and publishes real usage when the configured vault arrives after startup', async () => {
+    vi.useFakeTimers()
+    const vault = join(fresh('mount'), 'vault')
+    const h = harness({ load: loadUsage, scan: scanTalkUsage })
+    const stop = h.svc.startRecovery(() => () => undefined)
+    try {
+      h.cfg.vault = vault
+      await h.svc.sync()
+      await vi.advanceTimersByTimeAsync(120_000)
+      await h.svc.idle()
+      expect(h.watchers).toEqual([])
+      expect(h.svc.usage().size).toBe(0)
+      expect(h.log).toHaveLength(1)
+
+      mkdirSync(join(vault, '_assets'), { recursive: true })
+      writeFileSync(join(vault, '_assets', 'img-aaaaaaa.png'), 'invented')
+      writeFileSync(join(vault, 'late-outline.md'), '---\ntitle: Late talk\nauto_title_slide: false\n---\n\n### One\n![](assets/img-aaaaaaa.png)\n')
+      await vi.advanceTimersByTimeAsync(60_000)
+      await h.svc.idle()
+      const expected = [{ title: 'Late talk', relPath: 'late-outline.md', slide: 1 }]
+      expect(h.svc.usage().get('aaaaaaa')).toEqual(expected)
+      expect((await loadUsage(h.well, vault)).get('aaaaaaa')).toEqual(expected)
+      await vi.advanceTimersByTimeAsync(120_000)
+      await h.svc.idle()
+      expect(h.watchers).toEqual([{ vault, live: true }])
+    } finally {
+      stop()
+      h.svc.close()
+      vi.useRealTimers()
+    }
+  })
+
+  it('keeps a well.db that is refused on arrival off on subsequent checks', async () => {
+    vi.useFakeTimers()
+    const vault = join(fresh('mount'), 'vault')
+    const load = vi.fn(async () => new Map())
+    const scan = vi.fn(async () => ok)
+    const h = harness({ load, scan })
+    const stop = h.svc.startRecovery(() => () => undefined)
+    try {
+      h.cfg.vault = vault
+      const db = join(h.well, 'well.db')
+      const target = join(vault, 'uncreated.db')
+      symlinkSync(target, db)
+      await h.svc.sync()
+      mkdirSync(vault)
+      await vi.advanceTimersByTimeAsync(60_000)
+      await h.svc.idle()
+      expect(h.notes.at(-1)).toEqual({ ok: false, reason: 'db-refused' })
+      expect(h.log.at(-1)).toContain('well.db is a symbolic link')
+      expect(existsSync(target)).toBe(false)
+
+      renameSync(db, join(h.well, 'parked-link'))
+      await vi.advanceTimersByTimeAsync(120_000)
+      await h.svc.idle()
+      expect(h.watchers).toEqual([])
+      expect(load).not.toHaveBeenCalled()
+      expect(scan).not.toHaveBeenCalled()
+      expect(h.svc.usage().size).toBe(0)
+    } finally {
+      stop()
+      h.svc.close()
+      vi.useRealTimers()
+    }
+  })
+
+  it('publishes nothing for a late vault overtaken during its snapshot load', async () => {
+    const waiting = join(fresh('mount'), 'vault')
+    const newer = fresh('new-configured-vault')
+    const g = gate()
+    const load = vi.fn(async (_well: string, vault: string) => {
+      if (vault === waiting) await g.wait
+      return usageFor(vault)
+    })
+    const scan = vi.fn(async () => ok)
+    const h = harness({ load, scan })
+    const focus = new EventEmitter()
+    const stop = h.svc.startRecovery((check) => {
+      focus.on('focus', check)
+      return () => focus.off('focus', check)
+    })
+    try {
+      h.cfg.vault = waiting
+      await h.svc.sync()
+      mkdirSync(waiting)
+      focus.emit('focus')
+      expect(load).toHaveBeenCalledWith(h.well, waiting)
+
+      h.cfg.vault = newer
+      const switched = h.svc.sync()
+      g.open()
+      await switched
+      await h.svc.idle()
+      expect(h.watchers).toEqual([{ vault: newer, live: true }])
+      expect(scan.mock.calls).toHaveLength(1)
+      expect(scan).toHaveBeenCalledWith(h.well, newer, expect.any(Function), undefined)
+      expect([...h.svc.usage().keys()]).toEqual([newer])
+      expect(h.notes.filter((n) => n.ok)).toHaveLength(2) // B loaded and B scanned
+    } finally {
+      g.open()
+      stop()
+      h.svc.close()
+    }
+  })
+
+  it.each(['database', 'vault'] as const)('discards a late snapshot when the %s is replaced at the same path', async (replaced) => {
+    const vault = join(fresh('mount'), 'vault')
+    const replacementWell = fresh('replacement-well')
+    const firstRead = gate()
+    const resume = gate()
+    const published: string[] = []
+    let loading = 0
+    const load = async (well: string, root: string): Promise<UsageMap> => {
+      const attempt = ++loading
+      const snapshot = await loadUsage(well, root)
+      if (attempt === 1) {
+        firstRead.open()
+        await resume.wait
+      }
+      return snapshot
+    }
+    const h = harness({
+      load,
+      notify: (result) => {
+        if (result.ok) published.push(h.svc.usage().get('aaaaaaa')?.[0]?.title ?? 'empty')
+      }
+    })
+    const writeOutline = (title: string): void => {
+      mkdirSync(join(vault, '_assets'), { recursive: true })
+      writeFileSync(join(vault, '_assets', 'img-aaaaaaa.png'), 'invented')
+      writeFileSync(join(vault, 'late-outline.md'), `---\ntitle: ${title}\nauto_title_slide: false\n---\n\n### One\n![](assets/img-aaaaaaa.png)\n`)
+    }
+    const focus = new EventEmitter()
+    const stop = h.svc.startRecovery((check) => {
+      focus.on('focus', check)
+      return () => focus.off('focus', check)
+    })
+    try {
+      h.cfg.vault = vault
+      await h.svc.sync()
+      writeOutline('Before')
+      expect((await scanTalkUsage(h.well, vault)).status).toBe('ok')
+      focus.emit('focus')
+      await firstRead.wait
+
+      if (replaced === 'vault') renameSync(vault, vault + '-before')
+      writeOutline('After')
+      const writeWell = replaced === 'database' ? replacementWell : h.well
+      expect((await scanTalkUsage(writeWell, vault)).status).toBe('ok')
+      if (replaced === 'database') {
+        renameSync(join(h.well, 'well.db'), join(h.well, 'before.db'))
+        renameSync(join(replacementWell, 'well.db'), join(h.well, 'well.db'))
+      }
+      resume.open()
+      await h.svc.idle()
+      expect(published).toEqual(['After', 'After'])
+      expect(h.watchers).toEqual([{ vault, live: true }])
+    } finally {
+      resume.open()
+      stop()
+      h.svc.close()
+    }
+  })
+
   it("overlapping switches: A paused at its await, B requested and completed, A resumed -> only B's watcher, B's usage", async () => {
     const A = fresh('vault-a')
     const B = fresh('vault-b')
@@ -246,6 +420,7 @@ describe('vault pool recovery through Used in talks search', () => {
       svc, notes, log, focus, well, vault, outline, poolImage: join(pool, filename),
       add: () => writeFileSync(join(pool, filename), image),
       emitRename: () => emit('rename', `_assets/${filename}`),
+      emitOutlineChange: () => emit('change', use.relPath),
       search: () => handlers.get('archive:search')!({} as Electron.IpcMainInvokeEvent, '', { from: 'talks' })
     }
   }
@@ -335,6 +510,57 @@ describe('vault pool recovery through Used in talks search', () => {
     await svc.idle()
   }
 
+  it('rechecks a denied outline without reading healthy files until recovery or a forced scan', async () => {
+    vi.useFakeTimers()
+    const f = await fixture()
+    const healthy = join(f.vault, 'healthy')
+    mkdirSync(healthy)
+    const other = join(healthy, 'other-outline.md')
+    writeFileSync(other, '# Another invented talk')
+    const stop = f.svc.startRecovery(() => () => undefined)
+    try {
+      f.add()
+      await f.svc.refresh()
+      expect(f.svc.usage().get(id)).toEqual([use])
+      writeFileSync(f.outline, '---\ntitle: Repaired talk\nauto_title_slide: false\n---\n\n### One\n![](assets/img-aaaaaaa.png)\n')
+      read.mockImplementation((path) => {
+        if (path === f.outline) throw Object.assign(new Error('Fixture denies this outline'), { code: 'EACCES' })
+      })
+
+      read.mockClear()
+      await f.svc.refresh()
+      expect(read).toHaveBeenCalledWith(other)
+      expect(f.svc.usage().get(id)).toEqual([use])
+      expect((await loadUsage(f.well, f.vault)).get(id)).toEqual([use])
+
+      read.mockClear()
+      list.mockClear()
+      await nextMinute(f.svc)
+      await nextMinute(f.svc)
+      expect(read.mock.calls.filter(([path]) => path === f.outline)).toHaveLength(2)
+      expect(read).not.toHaveBeenCalledWith(other)
+      expect(list).not.toHaveBeenCalledWith(f.vault)
+      expect(list).not.toHaveBeenCalledWith(healthy)
+      expect(f.log).toHaveBeenCalledExactlyOnceWith(expect.stringContaining('a talk could not be read'))
+
+      f.emitOutlineChange()
+      await vi.advanceTimersByTimeAsync(4000)
+      await f.svc.idle()
+      expect(read).toHaveBeenCalledWith(other)
+      expect(f.svc.usage().get(id)).toEqual([use])
+
+      read.mockReset()
+      await nextMinute(f.svc)
+      expect(f.svc.usage().get(id)).toEqual([{ ...use, title: 'Repaired talk' }])
+      expect(await f.search()).toMatchObject([{ representative: { talkUses: [{ title: 'Repaired talk' }] } }])
+    } finally {
+      read.mockReset()
+      stop()
+      f.svc.close()
+      vi.useRealTimers()
+    }
+  })
+
   it('probes an unreadable folder without walking the vault again, then refreshes when it recovers', async () => {
     vi.useFakeTimers()
     const f = await fixture()
@@ -407,4 +633,87 @@ describe('vault pool recovery through Used in talks search', () => {
       vi.useRealTimers()
     }
   })
+
+  const titled = (title: string): string =>
+    `---\ntitle: ${title}\nauto_title_slide: false\n---\n\n### One\n![](assets/img-aaaaaaa.png)\n`
+
+  function failUsageWrites(well: string, count: number): void {
+    let attempts = 0
+    usageScript.mockImplementation((file, script) => {
+      if (file !== join(well, 'well.db') || ++attempts > count) return undefined
+      // Fail inside the transaction after the old rows were replaced, so SQLite must roll back.
+      return script.replace('\nCOMMIT;', `\nINSERT INTO injected_failure_${attempts} VALUES (1);\nCOMMIT;`)
+    })
+  }
+
+  it('keeps the last SQLite snapshot across failed writes and checks the source before retrying', async () => {
+    vi.useFakeTimers()
+    const f = await fixture()
+    const stop = f.svc.startRecovery(() => () => undefined)
+    try {
+      f.add()
+      await f.svc.refresh()
+      expect(f.svc.usage().get(id)).toEqual([use])
+      writeFileSync(f.outline, titled('Draft A'))
+      failUsageWrites(f.well, 2)
+      await f.svc.refresh()
+
+      read.mockClear()
+      list.mockClear()
+      await nextMinute(f.svc)
+      expect(read).not.toHaveBeenCalledWith(f.outline)
+      expect(list).not.toHaveBeenCalledWith(f.vault)
+      expect(f.svc.usage().get(id)).toEqual([use])
+      expect((await loadUsage(f.well, f.vault)).get(id)).toEqual([use])
+      expect(f.log).toHaveBeenCalledExactlyOnceWith(expect.stringContaining('injected_failure_1'))
+
+      writeFileSync(f.outline, titled('Draft B'))
+      await nextMinute(f.svc)
+      expect(read).toHaveBeenCalledWith(f.outline)
+      expect(f.svc.usage().get(id)).toEqual([{ ...use, title: 'Draft B' }])
+      expect((await loadUsage(f.well, f.vault)).get(id)).toEqual([{ ...use, title: 'Draft B' }])
+      expect(f.log).toHaveBeenCalledTimes(2)
+      expect(f.log).toHaveBeenLastCalledWith('talk usage recovered')
+    } finally {
+      usageScript.mockReset()
+      stop()
+      f.svc.close()
+      vi.useRealTimers()
+    }
+  })
+
+  it.each(['replace vault', 'add nested outline'] as const)(
+    'rediscovers outlines before retrying a failed write when an edit can %s', async (change) => {
+      vi.useFakeTimers()
+      const f = await fixture()
+      const nested = join(f.vault, 'nested')
+      mkdirSync(nested)
+      const stop = f.svc.startRecovery(() => () => undefined)
+      try {
+        f.add()
+        await f.svc.refresh()
+        failUsageWrites(f.well, 1)
+        await f.svc.refresh()
+        expect(f.log).toHaveBeenCalledExactlyOnceWith(expect.stringContaining('write-failed'))
+
+        const relPath = change === 'replace vault' ? 'new-outline.md' : join('nested', 'new-outline.md')
+        if (change === 'replace vault') {
+          renameSync(f.vault, f.vault + '-previous')
+          mkdirSync(f.vault)
+          symlinkSync(dirname(f.poolImage), join(f.vault, '_assets'))
+        }
+        writeFileSync(join(f.vault, relPath), titled('New invented talk'))
+        await nextMinute(f.svc)
+        const newUse = { ...use, title: 'New invented talk', relPath }
+        const expected = change === 'replace vault' ? [newUse] : [use, newUse]
+        expect(f.svc.usage().get(id)).toEqual(expected)
+        expect((await loadUsage(f.well, f.vault)).get(id)).toEqual(expected)
+      } finally {
+        usageScript.mockReset()
+        stop()
+        f.svc.close()
+        vi.useRealTimers()
+      }
+    }
+  )
 })
