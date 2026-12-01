@@ -8,13 +8,18 @@ export function lastLibrary() {
   return offlineTransaction(['settings'], 'readonly', (settings) => result(settings.get('expectedLibrary')))
 }
 
-export async function checkLibrary(library) {
-  if (library.protocol !== 1 || library.words !== true || !/^[\w-]{1,64}$/.test(library.libraryId ?? '') ||
+export function checkLibrary(library) {
+  if (library?.protocol !== 1 || library.words !== true || typeof library.libraryId !== 'string' ||
+      !/^[\w-]{1,64}$/.test(library.libraryId) ||
       typeof library.indexGeneration !== 'string' || !library.indexGeneration) throw new Error(WRONG_LIBRARY)
-  await offlineTransaction(['settings'], 'readwrite', async (settings) => {
+}
+
+export function rememberLibrary(libraryId) {
+  return offlineTransaction(['settings'], 'readwrite', async (settings) => {
     const previous = await result(settings.get('expectedLibrary'))
-    if (previous && previous !== library.libraryId) throw new Error(WRONG_LIBRARY)
-    if (!previous) await result(settings.put(library.libraryId, 'expectedLibrary'))
+    if (typeof previous === 'string' && previous) return previous
+    await result(settings.put(libraryId, 'expectedLibrary'))
+    return libraryId
   })
 }
 

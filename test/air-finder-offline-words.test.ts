@@ -84,17 +84,96 @@ test.skipIf(process.env.SLIDEWELL_FINDER_DOM !== '1')('the real search uses the 
       await page.getByRole('button', { name: /Lantern survey 1.1/ }).click()
       expect(await page.locator('#source time').count()).toBe(0)
       expect(await page.getByRole('button', { name: /Download slide render/ }).isEnabled()).toBe(true)
-      await page.route('**/api/library', (route) => route.fulfill({
-        json: { protocol: 1, libraryId: 'other-library', indexGeneration: source.indexGeneration, words: true, meaning: true }
-      }))
-      await search('lantern')
-      await page.locator('#status').getByText('A different library or finder version answered. Check your connection.').waitFor()
-      expect(await page.locator('#results button').count()).toBe(0)
       await context.close()
     } finally {
       await browser.close()
     }
   } finally {
     await host.close()
+  }
+}, 60_000)
+
+test.skipIf(process.env.SLIDEWELL_FINDER_DOM !== '1')('a second library can search live and only an explicit click forgets the previous library', async () => {
+  const first = await fixtureService()
+  try {
+    const second = await fixtureService(async ({ scope }) => { scope.libraryId = 'second-library' })
+    try {
+      const browser = await chromium.launch({ headless: true })
+      try {
+        const page = await browser.newPage()
+        await useFinderModules(page)
+        await page.goto(first.base)
+        const search = async () => {
+          await page.getByRole('searchbox').fill('lantern')
+          await page.getByRole('button', { name: 'Search', exact: true }).click()
+        }
+        const slide = page.getByRole('button', { name: /Lantern survey 1.1/ })
+        await search()
+        await slide.waitFor()
+        const original = await page.evaluate(async () => {
+          const { previewCatalogue } = await window.importFinderAsset('/finder-preview-catalogue.js')
+          const { pinPack, writePack } = await window.importFinderAsset('/finder-pinned-packs.js')
+          const { queuePack } = await window.importFinderAsset('/finder-pack-requests.js')
+          const { offlineTransaction } = await window.importFinderAsset('/finder-offline-db.js')
+          const library = await (await fetch('/api/library')).json()
+          const { items } = await (await fetch('/api/search?mode=words&q=lantern')).json()
+          const image = items.find((item) => item.corpusId === 'well')
+          const budget = 1024 * 1024
+          const pack = await pinPack({ libraryId: library.libraryId, item: image, operationId: 'pinned', budget })
+          await queuePack({ libraryId: library.libraryId, item: image, operationId: 'pending', budget })
+          const secondLibrary = { ...library, libraryId: 'second-library' }
+          const secondItem = { ...pack.item, libraryId: secondLibrary.libraryId }
+          await previewCatalogue().remember(secondLibrary, [secondItem])
+          await offlineTransaction(['packs', 'settings'], 'readwrite', (packs, settings) =>
+            writePack(packs, settings, 'pinned', secondItem, pack, budget))
+          await queuePack({ libraryId: secondLibrary.libraryId, item: { ...secondItem, itemId: 'well:unmatched' },
+            operationId: 'pending', budget })
+          return image.itemId
+        })
+        const alternateResults = await (await second.request('/api/search?mode=words&q=lantern')).json()
+        expect(alternateResults.items.some((item: { itemId: string }) => item.itemId === original)).toBe(true)
+        const counts = (libraryId: string) => page.evaluate(async (id) => {
+          const { offlineTransaction, result } = await window.importFinderAsset('/finder-offline-db.js')
+          return offlineTransaction(['previews', 'packs', 'operations'], 'readonly', (...stores) =>
+            Promise.all(stores.map((store) => result(store.index('library').count(id)))))
+        }, libraryId)
+        const oldCounts = await counts('fixture-library')
+        expect(oldCounts).toEqual([expect.any(Number), 1, 1])
+        expect(oldCounts[0]).toBeGreaterThan(0)
+        await page.route('**/api/**', async (route) => {
+          const url = new URL(route.request().url())
+          const response = await second.request(url.pathname + url.search)
+          await route.fulfill({ status: response.status, contentType: response.headers.get('content-type')!,
+            body: Buffer.from(await response.arrayBuffer()) })
+        })
+        await page.reload()
+        await page.waitForFunction(() => document.querySelector('#connection')?.textContent !== 'Connecting to the library…')
+        expect(await page.locator('#connection').textContent()).toBe('This is a different library from the one kept on this computer.')
+        await search()
+        await slide.click()
+        expect(await page.locator('#source').textContent()).toContain('second-library')
+        expect(await page.locator('#results time').count()).toBe(0)
+        expect(await counts('fixture-library')).toEqual(oldCounts)
+        const forget = page.getByRole('button', { name: 'Forget the kept copy' })
+        const [retried] = await Promise.all([
+          page.waitForResponse((response) => response.url().includes('/api/search?')), forget.click()
+        ])
+        expect(retried.ok()).toBe(true)
+        await slide.waitFor()
+        expect(await forget.count()).toBe(0)
+        expect(await counts('fixture-library')).toEqual([0, 0, 0])
+        expect(await counts('second-library')).toEqual([expect.any(Number), 1, 1])
+        expect(await page.evaluate(async () => {
+          const { lastLibrary } = await window.importFinderAsset('/finder-local-words.js')
+          return lastLibrary()
+        })).toBe('second-library')
+      } finally {
+        await browser.close()
+      }
+    } finally {
+      await second.close()
+    }
+  } finally {
+    await first.close()
   }
 }, 60_000)

@@ -54,3 +54,30 @@ export async function offlineTransaction(names, mode, action) {
     throw error
   }
 }
+
+export async function forgetLibrary(libraryId) {
+  // An omitted key would select the whole index. Require an explicit library.
+  if (typeof libraryId !== 'string' || !libraryId) throw new TypeError('A library ID is required')
+  await offlineTransaction(['previews', 'packs', 'operations', 'settings'], 'readwrite',
+    async (previews, packs, operations, settings) => {
+      for (const [store, counter, size] of [
+        [previews, 'previewBytes', 'bytes'],
+        [packs, 'pinBytes', 'bytes'],
+        [operations, 'pendingPinBytes', 'reservedBytes']
+      ]) {
+        const rows = await result(store.index('library').getAll(libraryId))
+        let removed = 0
+        for (const row of rows) {
+          await result(store.delete(row.key))
+          if (Number.isSafeInteger(row[size]) && row[size] > 0) removed += row[size]
+        }
+        if (removed) {
+          const total = await result(settings.get(counter))
+          await result(settings.put(Math.max(0, (total ?? 0) - removed), counter))
+        }
+      }
+      if (await result(settings.get('expectedLibrary')) === libraryId) {
+        await result(settings.delete('expectedLibrary'))
+      }
+    })
+}
