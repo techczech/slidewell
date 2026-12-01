@@ -165,6 +165,65 @@ describe('talk usage service: one queue for switches and scans', () => {
     }
   })
 
+  it.each(['database', 'vault'] as const)('discards a late snapshot when the %s is replaced at the same path', async (replaced) => {
+    const vault = join(fresh('mount'), 'vault')
+    const replacementWell = fresh('replacement-well')
+    const firstRead = gate()
+    const resume = gate()
+    const published: string[] = []
+    let loading = 0
+    const load = async (well: string, root: string): Promise<UsageMap> => {
+      const attempt = ++loading
+      const snapshot = await loadUsage(well, root)
+      if (attempt === 1) {
+        firstRead.open()
+        await resume.wait
+      }
+      return snapshot
+    }
+    const h = harness({
+      load,
+      notify: (result) => {
+        if (result.ok) published.push(h.svc.usage().get('aaaaaaa')?.[0]?.title ?? 'empty')
+      }
+    })
+    const writeOutline = (title: string): void => {
+      mkdirSync(join(vault, '_assets'), { recursive: true })
+      writeFileSync(join(vault, '_assets', 'img-aaaaaaa.png'), 'invented')
+      writeFileSync(join(vault, 'late-outline.md'), `---\ntitle: ${title}\nauto_title_slide: false\n---\n\n### One\n![](assets/img-aaaaaaa.png)\n`)
+    }
+    const focus = new EventEmitter()
+    const stop = h.svc.startRecovery((check) => {
+      focus.on('focus', check)
+      return () => focus.off('focus', check)
+    })
+    try {
+      h.cfg.vault = vault
+      await h.svc.sync()
+      writeOutline('Before')
+      expect((await scanTalkUsage(h.well, vault)).status).toBe('ok')
+      focus.emit('focus')
+      await firstRead.wait
+
+      if (replaced === 'vault') renameSync(vault, vault + '-before')
+      writeOutline('After')
+      const writeWell = replaced === 'database' ? replacementWell : h.well
+      expect((await scanTalkUsage(writeWell, vault)).status).toBe('ok')
+      if (replaced === 'database') {
+        renameSync(join(h.well, 'well.db'), join(h.well, 'before.db'))
+        renameSync(join(replacementWell, 'well.db'), join(h.well, 'well.db'))
+      }
+      resume.open()
+      await h.svc.idle()
+      expect(published).toEqual(['After', 'After'])
+      expect(h.watchers).toEqual([{ vault, live: true }])
+    } finally {
+      resume.open()
+      stop()
+      h.svc.close()
+    }
+  })
+
   it("overlapping switches: A paused at its await, B requested and completed, A resumed -> only B's watcher, B's usage", async () => {
     const A = fresh('vault-a')
     const B = fresh('vault-b')

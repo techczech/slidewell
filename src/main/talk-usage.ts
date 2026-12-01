@@ -42,13 +42,19 @@ function dbPath(root: string): string {
 const real = (p: string): string | null => {
   try { return realpathSync(p) } catch { return null }
 }
-function resolveVault(root: string): string | null {
+function resolveVault(root: string): { path: string; identity: string } | null {
   const vault = real(root)
-  try { return vault && statSync(vault).isDirectory() ? vault : null } catch { return null }
+  if (!vault) return null
+  try {
+    const st = statSync(vault, { bigint: true })
+    return st.isDirectory() ? { path: vault, identity: `${st.dev}:${st.ino}` } : null
+  } catch { return null }
 }
 const inside = (child: string, parent: string): boolean => child === parent || child.startsWith(parent.endsWith(sep) ? parent : parent + sep)
 
-export type WellDbCheck = { ok: true; file: string; vault: string } | { ok: false; reason: string; vaultUnavailable?: true }
+export type WellDbCheck =
+  | { ok: true; file: string; fileIdentity: string | null; vault: string; vaultIdentity: string }
+  | { ok: false; reason: string; vaultUnavailable?: true }
 
 /**
  * The one containment check for every writable open of well.db on the talk-usage path. Returns the
@@ -63,17 +69,19 @@ export function checkWellDb(wellRoot: string, vaultRoot: string): WellDbCheck {
   if (!v) return { ok: false, reason: 'the vault folder could not be resolved', vaultUnavailable: true }
   const w = real(wellRoot)
   if (!w) return { ok: false, reason: 'the well folder could not be resolved' }
-  if (inside(w, v)) return { ok: false, reason: 'the well folder is inside the vault' }
+  if (inside(w, v.path)) return { ok: false, reason: 'the well folder is inside the vault' }
   const file = join(w, 'well.db')
+  let fileIdentity: string | null = null
   try {
-    const st = lstatSync(file)
+    const st = lstatSync(file, { bigint: true })
     if (st.isSymbolicLink()) return { ok: false, reason: 'well.db is a symbolic link' }
     // a hard link shares its data with another path, which may be inside the vault
-    if (st.nlink > 1) return { ok: false, reason: 'well.db has more than one hard link' }
+    if (st.nlink > 1n) return { ok: false, reason: 'well.db has more than one hard link' }
+    fileIdentity = `${st.dev}:${st.ino}`
   } catch (e) {
     if ((e as NodeJS.ErrnoException).code !== 'ENOENT') return { ok: false, reason: 'well.db could not be checked' }
   }
-  return { ok: true, file, vault: v }
+  return { ok: true, file, fileIdentity, vault: v.path, vaultIdentity: v.identity }
 }
 
 // Contract for every reader of these tables (SlideWell's loadUsage, and TalkWeaver later): the rows
@@ -181,7 +189,7 @@ export function readPool(vault: string): Set<string> | null {
 export async function scanTalkUsage(
   root: string, vaultRoot: string, isCurrent: () => boolean = () => true, knownPool?: PoolCheckState
 ): Promise<ScanOutcome> {
-  const vault = resolveVault(vaultRoot)
+  const vault = resolveVault(vaultRoot)?.path
   if (!vault) return { status: 'kept', reason: 'vault-unavailable' }
   const pool = readPool(vault)
   if (!pool) return { status: 'kept', reason: 'read-failed', detail: 'the image pool could not be read' }

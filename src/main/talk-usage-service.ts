@@ -133,8 +133,13 @@ export function createTalkUsageService(deps: TalkUsageDeps): TalkUsageService {
     try { loaded = await load(well, vault) } catch { loaded = new Map() }
     // overtaken while loading: install nothing, publish nothing; a fresh switch reads the new config
     if (closed || keyOf(deps.wellRoot(), deps.vaultRoot()) !== key) { void enqueue('sync'); return }
+    // A mount or database can be replaced at the same path while SQLite is reading.
     const checked = checkWellDb(well, vault)
-    if (!checked.ok || checked.vault !== db.vault || checked.file !== db.file) { void enqueue('sync'); return }
+    if (!checked.ok || checked.vault !== db.vault || checked.file !== db.file ||
+      checked.vaultIdentity !== db.vaultIdentity || checked.fileIdentity !== db.fileIdentity) {
+      void enqueue('sync')
+      return
+    }
     usage = loaded
     let live = true
     const inner = (deps.watch ?? watchVault)(vault, () => { if (live) void enqueue('scan') })
