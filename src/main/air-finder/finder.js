@@ -68,12 +68,8 @@ async function describe(signal) {
   const library = await (await request('/api/library', signal)).json()
   signal.throwIfAborted()
   checkLibrary(library)
-  let kept
-  try {
-    kept = await rememberLibrary(library.libraryId)
-  } catch (error) {
-    if (!(error instanceof DOMException)) throw error
-  }
+  // Saving the local copy is optional for a valid live library.
+  const kept = await rememberLibrary(library.libraryId).catch(() => undefined)
   signal.throwIfAborted()
   libraryId = library.libraryId
   differentKeptLibrary = kept === libraryId ? undefined : kept

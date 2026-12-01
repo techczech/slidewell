@@ -93,6 +93,71 @@ test.skipIf(process.env.SLIDEWELL_FINDER_DOM !== '1')('the real search uses the 
   }
 }, 60_000)
 
+test.skipIf(process.env.SLIDEWELL_FINDER_DOM !== '1')('a malformed stored row leaves other offline Words results usable', async () => {
+  const host = await fixtureService()
+  try {
+    const browser = await chromium.launch({ headless: true })
+    try {
+      const page = await browser.newPage()
+      await useFinderModules(page)
+      await page.goto(host.base)
+      const search = async () => {
+        await page.getByRole('searchbox').fill('lantern')
+        await page.getByRole('button', { name: 'Search', exact: true }).click()
+      }
+      await search()
+      const good = page.getByRole('button', { name: /Lantern survey 1.1/ })
+      await good.waitFor()
+      await page.evaluate(async () => {
+        const { offlineTransaction, result } = await window.importFinderAsset('/finder-offline-db.js')
+        await offlineTransaction(['previews'], 'readwrite', async (previews) => {
+          const [valid] = await result(previews.index('library').getAll('fixture-library'))
+          await result(previews.add({ ...valid, key: 'malformed-fixture', preview: undefined,
+            item: { ...valid.item, itemId: 'malformed-fixture', title: 123 } }))
+          await result(previews.add({ ...valid, key: 'undated-fixture', cachedAt: NaN, preview: undefined,
+            item: { ...valid.item, itemId: 'undated-fixture', title: 'Undated lantern' } }))
+        })
+      })
+      await page.route('**/api/**', (route) => route.abort('internetdisconnected'))
+      await search()
+      await good.locator('time').waitFor({ timeout: 3000 })
+      expect(await good.locator('time').getAttribute('datetime')).toMatch(/^\d{4}-\d\d-\d\dT/)
+      expect(await page.locator('#status').textContent()).toContain('from the cached subset')
+      expect(await page.getByRole('button', { name: /123/ }).count()).toBe(0)
+      expect(await page.getByRole('button', { name: /Undated lantern/ }).count()).toBe(0)
+    } finally {
+      await browser.close()
+    }
+  } finally {
+    await host.close()
+  }
+}, 60_000)
+
+test.skipIf(process.env.SLIDEWELL_FINDER_DOM !== '1').each(['missing', 'throwing'])(
+  'live Words works with %s IndexedDB', async (availability) => {
+    const host = await fixtureService()
+    try {
+      const browser = await chromium.launch({ headless: true })
+      try {
+        const page = await browser.newPage()
+        await page.addInitScript((mode) => {
+          if (mode === 'missing') Object.defineProperty(window, 'indexedDB', { value: undefined })
+          else Object.defineProperty(indexedDB, 'open', { value() { throw new Error('Fixture storage denied') } })
+        }, availability)
+        await page.goto(host.base)
+        await page.getByRole('searchbox').fill('lantern')
+        await page.getByRole('button', { name: 'Search', exact: true }).click()
+        await page.getByRole('button', { name: /Lantern survey 1.1/ }).waitFor({ timeout: 3000 })
+        expect(await page.locator('#results time').count()).toBe(0)
+      } finally {
+        await browser.close()
+      }
+    } finally {
+      await host.close()
+    }
+  }, 60_000
+)
+
 test.skipIf(process.env.SLIDEWELL_FINDER_DOM !== '1')('a second library can search live and only an explicit click forgets the previous library', async () => {
   const first = await fixtureService()
   try {
