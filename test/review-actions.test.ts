@@ -635,3 +635,29 @@ it('refuses Undo in a replacement database at the same path and can undo on retu
   expect(proposal('hd2')).toMatchObject({ answer: null, answered_at: null })
   expect((await svc.overview()).canUndo).toBe(false)
 })
+
+it('keeps both saved halves of a Review action when Undo cannot restore its answer', async () => {
+  const applied = await svc.act('hd2', 'throwaway')
+  expect(applied.ok).toBe(true)
+  const beforeDecision = decision('hd2')
+  const beforeAnswer = proposal('hd2')
+  const db = new DatabaseSync(join(well, 'triage.db'))
+  try {
+    db.exec(`CREATE TABLE undo_fixture_block (enabled INTEGER);
+      INSERT INTO undo_fixture_block VALUES (1);
+      CREATE TRIGGER refuse_review_answer BEFORE UPDATE OF answer ON sorter_proposals
+      WHEN OLD.hash = 'hd2' AND NEW.answer IS NULL AND (SELECT enabled FROM undo_fixture_block)
+      BEGIN SELECT RAISE(ABORT, 'fixture refuses the stored Review answer'); END`)
+    expect(await svc.undo()).toMatchObject({ ok: false, hash: 'hd2' })
+    expect(decision('hd2')).toEqual(beforeDecision)
+    expect(proposal('hd2')).toEqual(beforeAnswer)
+    expect((await svc.overview()).canUndo).toBe(true)
+
+    db.exec('UPDATE undo_fixture_block SET enabled = 0')
+    expect(await svc.undo()).toMatchObject({ ok: true, hash: 'hd2', undoId: applied.undoId })
+    expect(decision('hd2')).toBeUndefined()
+    expect(proposal('hd2')).toMatchObject({ answer: null, answered_at: null })
+  } finally {
+    db.close()
+  }
+})
