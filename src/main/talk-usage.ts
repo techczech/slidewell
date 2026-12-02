@@ -224,7 +224,8 @@ function inputStamp(path: string): string | null {
 
 /**
  * Read every talk and replace the usage snapshot in one transaction. Read-only on the vault.
- * A recovery check skips an unchanged published pool. After a read failure, it probes only
+ * Check that the database is available before walking. A recovery check skips an unchanged
+ * published pool. After a read failure, it probes only
  * the blocked folders or outline before doing a fresh walk.
  * `isCurrent` lets the caller drop a result whose vault is no longer the current one; it is asked
  * again immediately before the write.
@@ -232,14 +233,17 @@ function inputStamp(path: string): string | null {
 export async function scanTalkUsage(
   root: string, vaultRoot: string, isCurrent: () => boolean = () => true, knownPool?: PoolCheckState
 ): Promise<ScanOutcome> {
-  const binding = resolveVault(vaultRoot)
-  if (!binding) return { status: 'kept', reason: 'vault-unavailable' }
-  const { vault, vaultIdentity } = binding
+  const checked = checkWellDb(root, vaultRoot)
+  if (!checked.ok) {
+    if (checked.vaultUnavailable) return { status: 'kept', reason: 'vault-unavailable' }
+    return { status: 'kept', reason: 'db-refused', detail: checked.reason }
+  }
+  const { vault, vaultIdentity } = checked
   const pool = readPool(vault)
   if (!pool) return { status: 'kept', reason: 'read-failed', detail: 'the image pool could not be read' }
   const poolKey = [...pool].sort().join(',')
-  const state = { ...binding, poolKey }
-  const previous = sameVault(knownPool, binding) ? knownPool : undefined
+  const state = { vault, vaultIdentity, poolKey }
+  const previous = sameVault(knownPool, checked) ? knownPool : undefined
   const blocked = previous?.blocked
   if (blocked) {
     const stillBlocked = 'folders' in blocked
@@ -296,7 +300,7 @@ export async function scanTalkUsage(
   const db = checkWellDb(root, vaultRoot)
   if (!db.ok && db.vaultUnavailable) return { status: 'kept', reason: 'superseded' }
   if (!db.ok) return { status: 'kept', reason: 'db-refused', detail: db.reason }
-  if (!sameVault(db, binding)) return { status: 'kept', reason: 'superseded' }
+  if (!sameVault(db, checked)) return { status: 'kept', reason: 'superseded' }
   let writeFailure: string | undefined
   try {
     // one sqlite3 process, one connection, one transaction: readers see the old or the new snapshot, never a mix
@@ -304,7 +308,7 @@ export async function scanTalkUsage(
   } catch (e) {
     writeFailure = e instanceof Error ? e.message : String(e)
   }
-  if (!isCurrent() || !sameVault(resolveVault(vaultRoot), binding)) return { status: 'kept', reason: 'superseded' }
+  if (!isCurrent() || !sameVault(resolveVault(vaultRoot), checked)) return { status: 'kept', reason: 'superseded' }
   if (writeFailure !== undefined) {
     return {
       status: 'kept', reason: 'write-failed', detail: writeFailure,
