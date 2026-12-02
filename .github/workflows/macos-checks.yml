@@ -1,0 +1,40 @@
+name: macOS checks
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  macos:
+    name: macOS unit and type checks
+    runs-on: macos-15
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 24
+          cache: npm
+      - name: Fetch and verify App Patterns packages
+        run: node scripts/fetch-app-patterns.mjs
+      - name: Install dependencies
+        run: npm ci
+      - name: Check the system SQLite CLI
+        id: sqlite
+        run: /usr/bin/sqlite3 --version
+      - name: Typecheck main, preload and renderer
+        run: npm run typecheck
+      - name: Run unit tests
+        # Report unit results even when typechecking fails, provided setup succeeded.
+        if: ${{ !cancelled() && steps.sqlite.outcome == 'success' }}
+        run: npm test
