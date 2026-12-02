@@ -1,7 +1,7 @@
 import { readFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
-import { chromium } from 'playwright'
+import { chromium, type Route } from 'playwright'
 import { expect, test } from 'vitest'
 import { fixtureService } from './support/finder-service'
 import { snapshotFinderStorage, useFinderModules } from './support/finder-offline-browser'
@@ -178,11 +178,13 @@ test.skipIf(process.env.SLIDEWELL_FINDER_DOM !== '1')('a second library can sear
         const page = await browser.newPage()
         await useFinderModules(page)
         await page.goto(first.base)
-        const search = async () => {
-          await page.getByRole('searchbox').fill('lantern')
+        await page.waitForFunction(() => navigator.serviceWorker.controller !== null)
+        const search = async (query = 'lantern') => {
+          await page.getByRole('searchbox').fill(query)
           await page.getByRole('button', { name: 'Search', exact: true }).click()
         }
         const originalSlide = page.getByRole('button', { name: /Lantern survey 1.1/ })
+        const originalImage = page.getByRole('button', { name: /^lantern photo\b/ })
         const secondImage = page.getByRole('button', { name: /second library lantern/ })
         await search()
         await originalSlide.waitFor()
@@ -232,12 +234,13 @@ test.skipIf(process.env.SLIDEWELL_FINDER_DOM !== '1')('a second library can sear
           return offlineTransaction(['previews', 'packs', 'operations'], 'readonly', (...stores) =>
             Promise.all(stores.map((store) => result(store.index('library').count(id)))))
         }, libraryId)
-        await page.route('**/api/**', async (route) => {
+        const fromSecond = async (route: Route) => {
           const url = new URL(route.request().url())
           const response = await second.request(url.pathname + url.search)
           await route.fulfill({ status: response.status, contentType: response.headers.get('content-type')!,
             body: Buffer.from(await response.arrayBuffer()) })
-        })
+        }
+        await page.route('**/api/**', fromSecond)
         await page.reload()
         await page.waitForFunction(() => document.querySelector('#connection')?.textContent !== 'Connecting to the library…')
         expect(await page.locator('#connection').textContent()).toBe('This is a different library from the one kept on this computer.')
@@ -246,9 +249,46 @@ test.skipIf(process.env.SLIDEWELL_FINDER_DOM !== '1')('a second library can sear
         await page.waitForFunction(() => document.querySelector<HTMLImageElement>('#preview')!.naturalWidth > 0)
         expect(await page.locator('#source').textContent()).toContain('second-library')
         expect(await page.locator('#results time').count()).toBe(0)
-        expect(await page.getByRole('button', { name: /^lantern photo\b/ }).count()).toBe(0)
+        expect(await originalImage.count()).toBe(0)
         expect(await snapshotFinderStorage(page), 'live second-library results must leave kept storage untouched')
           .toEqual(kept)
+
+        await page.unroute('**/api/**', fromSecond)
+        await page.route('**/api/**', (route) => route.abort('internetdisconnected'))
+        await page.context().setOffline(true)
+        await page.reload()
+        await page.waitForFunction(() => document.querySelector<HTMLOptionElement>('option[value=meaning]')?.disabled)
+        await search()
+        await originalImage.click()
+        expect(await page.locator('#source').textContent()).toContain('fixture-library')
+        await page.locator('#source time').waitFor()
+        expect(await secondImage.count()).toBe(0)
+        expect(await page.getByRole('button', { name: /Earlier second library lantern/ }).count()).toBe(0)
+        await page.waitForFunction(() => document.querySelector<HTMLImageElement>('#preview')!.naturalWidth > 0)
+        const [download] = await Promise.all([
+          page.waitForEvent('download'), page.getByRole('button', { name: 'Download image' }).click()
+        ])
+        expect(await readFile((await download.path())!)).toEqual(first.fixture.bytes)
+        expect(await snapshotFinderStorage(page)).toEqual(kept)
+
+        await page.context().setOffline(false)
+        await page.unroute('**/api/**')
+        await page.reload()
+        // Return to the first library without matching the queued image and resuming its transfer.
+        await search('"lantern survey"')
+        await originalSlide.click()
+        expect(await page.locator('#source').textContent()).toContain('fixture-library')
+        expect(await page.locator('#results time').count()).toBe(0)
+        expect(await originalImage.count()).toBe(0)
+        const reconnected = await snapshotFinderStorage(page)
+        expect(reconnected.settings.expectedLibrary).toBe(kept.settings.expectedLibrary)
+        expect(reconnected.packs).toEqual(kept.packs)
+        expect(reconnected.operations).toEqual(kept.operations)
+
+        await page.route('**/api/**', fromSecond)
+        await page.reload()
+        await search()
+        await secondImage.waitFor()
         const forget = page.getByRole('button', { name: 'Forget the kept copy' })
         const [retried] = await Promise.all([
           page.waitForResponse((response) => response.url().includes('/api/search?')), forget.click()
