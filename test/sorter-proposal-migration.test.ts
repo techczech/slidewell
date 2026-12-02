@@ -1,6 +1,9 @@
+import { mkdtempSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { expect, it } from 'vitest'
-import { migrateProposalColumns } from '../src/main/sorter/store'
+import { migrateProposalColumns, SorterStore } from '../src/main/sorter/store'
 
 it('applies the new proposal schema and the previous Throwaway dates together', () => {
   const db = new DatabaseSync(':memory:')
@@ -29,5 +32,30 @@ it('applies the new proposal schema and the previous Throwaway dates together', 
     ])
   } finally {
     db.close()
+  }
+})
+
+it('keeps a previously partially migrated Throwaway date when proposing the same result again', () => {
+  const root = mkdtempSync(join(tmpdir(), 'sw-proposal-date-'))
+  const store = new SorterStore(root)
+  const db = new DatabaseSync(join(root, 'triage.db'))
+  const old = '2026-09-01T12:00:00.000Z'
+  const recorded = '2026-09-02T12:00:00.000Z'
+  const row = (hash: string, proposal: 'keep' | 'throwaway') => ({ hash, proposal, confidence: 0.75, pKeep: 0.2, reason: 'fixture', rule: null })
+  try {
+    store.writeProposals([row('legacy', 'throwaway'), row('already-migrated', 'throwaway'), row('changed', 'keep')], 'fixture', null)
+    db.prepare("UPDATE sorter_proposals SET proposed_at = ?, throwaway_since = NULL WHERE hash IN ('legacy', 'changed')").run(old)
+    db.prepare("UPDATE sorter_proposals SET proposed_at = ?, throwaway_since = ? WHERE hash = 'already-migrated'").run(old, recorded)
+
+    store.writeProposals([row('legacy', 'throwaway'), row('already-migrated', 'throwaway'), row('changed', 'throwaway')], 'fixture', null)
+    const clock = (hash: string) => db.prepare('SELECT proposed_at, throwaway_since FROM sorter_proposals WHERE hash = ?').get(hash)
+    expect(clock('legacy')).toMatchObject({ throwaway_since: old })
+    expect(clock('already-migrated')).toMatchObject({ throwaway_since: recorded })
+    const firstThrowaway = clock('changed')!
+    expect(firstThrowaway.throwaway_since).toBe(firstThrowaway.proposed_at)
+  } finally {
+    db.close()
+    store.close()
+    rmSync(root, { recursive: true, force: true })
   }
 })
