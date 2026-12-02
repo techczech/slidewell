@@ -25,6 +25,7 @@ function fixture(overlap = false) {
   const root = mkdtempSync(join(tmpdir(), 'sw-others-ipc-'))
   scratch.push(root)
   const personal = join(root, 'personal')
+  let currentPersonal = personal
   const others = overlap ? join(personal, 'others') : join(root, 'others')
   const matching = join(others, 'extracted', 'matching')
   const kept = join(others, 'extracted', 'kept')
@@ -37,7 +38,7 @@ function fixture(overlap = false) {
   install({
     appHandle: (channel, handler) => void handlers.set(channel, handler),
     dialog: { showMessageBox, showOpenDialog: vi.fn(async () => ({ canceled: true, filePaths: [] })) },
-    archiveRoot: () => personal,
+    archiveRoot: () => currentPersonal,
     archiveAvailable: () => false,
     othersArchiveRootResolved: () => others,
     othersArchiveAvailable: () => true,
@@ -48,7 +49,7 @@ function fixture(overlap = false) {
     sendConvertLine: vi.fn()
   })
   const invoke = (channel: string, ...args: unknown[]) => handlers.get(channel)!({} as IpcMainInvokeEvent, ...args)
-  return { personal, others, matching, kept, marker, showMessageBox, invoke }
+  return { personal, others, matching, kept, marker, showMessageBox, invoke, setPersonal: (path: string) => { currentPersonal = path } }
 }
 
 describe("Others' Library IPC", () => {
@@ -95,4 +96,31 @@ describe.each(['settings:clear-others-library', 'others:delete-matching'])('%s c
     expect(readFileSync(join(others, relative), 'utf8')).toBe('replacement library')
     expect(showMessageBox).toHaveBeenCalledTimes(1)
   })
+})
+
+describe.each(['settings:clear-others-library', 'others:delete-matching'])('%s authority', (channel) => {
+  it('refuses if the personal archive is repointed to the approved directory', async () => {
+    const { others, matching, showMessageBox, invoke, setPersonal } = fixture()
+    vi.mocked(listDecks).mockResolvedValue([{ id: 'matching' }] as Awaited<ReturnType<typeof listDecks>>)
+    const marker = join(matching, 'original.txt')
+    writeFileSync(marker, 'now in the personal archive')
+    showMessageBox.mockImplementationOnce(async () => {
+      setPersonal(others)
+      return { response: 1, checkboxChecked: false }
+    })
+
+    await expect(invoke(channel, '', {})).resolves.toMatchObject({ ok: false })
+    expect(readFileSync(marker, 'utf8')).toBe('now in the personal archive')
+    expect(showMessageBox).toHaveBeenCalledTimes(1)
+  })
+})
+
+it("still clears a stable Others' Library without removing the personal archive", async () => {
+  const { others, matching, kept, marker, invoke } = fixture()
+
+  await expect(invoke('settings:clear-others-library')).resolves.toEqual({ ok: true })
+  expect(existsSync(matching)).toBe(false)
+  expect(existsSync(kept)).toBe(false)
+  expect(existsSync(join(others, 'registry'))).toBe(false)
+  expect(readFileSync(marker, 'utf8')).toBe('unchanged')
 })
