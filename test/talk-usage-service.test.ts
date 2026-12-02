@@ -70,7 +70,7 @@ function harness(over: Partial<TalkUsageDeps> = {}) {
 }
 
 describe('talk usage service: one queue for switches and scans', () => {
-  it.each([false, true])('publishes the saved map before the first scan on reopen (vault replaced: %s)', async (replaceVault) => {
+  it.each([false, true])('only reuses the same vault’s saved map before the first scan on reopen (vault replaced: %s)', async (replaceVault) => {
     const vault = fresh('restart-vault')
     const well = fresh('restart-well')
     const id = 'aaaaaaa'
@@ -118,10 +118,9 @@ describe('talk usage service: one queue for switches and scans', () => {
     try {
       await reopened.sync()
       await started.wait
-      // Characterise the bug: even a replacement vault publishes the first vault's map here.
       // The new scan cannot have affected either the notification or the map at this point.
       expect(publications).toHaveLength(1)
-      expect(publications[0].get(id)).toEqual([before])
+      expect(publications[0].get(id)).toEqual(replaceVault ? undefined : [before])
       expect(reopened.usage()).toBe(publications[0])
       resume.open()
       await reopened.idle()
@@ -699,6 +698,34 @@ describe('vault pool recovery through Used in talks search', () => {
 
   const titled = (title: string): string =>
     `---\ntitle: ${title}\nauto_title_slide: false\n---\n\n### One\n![](assets/img-aaaaaaa.png)\n`
+
+  it('discards the result of a write overtaken by a same-path vault replacement', async () => {
+    const f = await fixture()
+    try {
+      f.add()
+      await f.svc.refresh()
+      expect(f.svc.usage().get(id)).toEqual([use])
+      writeFileSync(f.outline, titled('Superseded scan'))
+      const publications: Array<string | undefined> = []
+      f.notes.mockImplementation(() => { publications.push(f.svc.usage().get(id)?.[0]?.title) })
+      usageScript.mockImplementationOnce(() => {
+        // Rows for the old vault are prepared and about to reach SQLite.
+        renameSync(f.vault, f.vault + '-previous')
+        mkdirSync(f.vault)
+        symlinkSync(dirname(f.poolImage), join(f.vault, '_assets'))
+        writeFileSync(f.outline, titled('Replacement talk'))
+        return undefined
+      })
+
+      await f.svc.refresh()
+      await f.svc.idle()
+      expect(publications).toEqual([undefined, 'Replacement talk'])
+      expect((await loadUsage(f.well, f.vault)).get(id)).toEqual([{ ...use, title: 'Replacement talk' }])
+    } finally {
+      usageScript.mockReset()
+      f.svc.close()
+    }
+  })
 
   function failUsageWrites(well: string, count: number): void {
     let attempts = 0

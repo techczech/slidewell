@@ -3,7 +3,7 @@ import { mkdtempSync, mkdirSync, rmSync, readFileSync, readdirSync, statSync, ls
 import { join } from 'node:path'
 import { createHash } from 'node:crypto'
 import { findTalkFiles, scanTalkUsage, loadUsage, groupUsage, talkAbsPath, checkWellDb, readPool, isTalkOutlinePath, isVaultChangeRelevant } from '../src/main/talk-usage'
-import { query, runScript } from '../src/main/sqlite'
+import { query, run, runScript } from '../src/main/sqlite'
 
 const fixture = join(__dirname, 'fixtures', 'talk-vault')
 const scratch = realpathSync(mkdtempSync(join(__dirname, '.scratch-usage-')))
@@ -89,6 +89,9 @@ describe('scanTalkUsage', () => {
     for (const no of ['0000000', '9999999', '8888888', '6666666', '5555555', '4444444', '3333333', '2222222', '1111111']) expect(usage.has(no)).toBe(false)
     const meta = await query<{ key: string; value: string }>(join(well, 'well.db'), 'SELECT key, value FROM talk_usage_meta')
     expect(meta.find((m) => m.key === 'vault_root')?.value).toBe(realpathSync(fixture))
+    const checked = checkWellDb(well, fixture)
+    if (!checked.ok) throw new Error(checked.reason)
+    expect(meta).toContainEqual({ key: 'vault_identity', value: checked.vaultIdentity })
     await scanTalkUsage(well, fixture)
     expect((await loadUsage(well, fixture)).get('aaaaaaa')?.length).toBe(2)
     expect(fingerprint(fixture)).toBe(before)
@@ -100,6 +103,24 @@ describe('scanTalkUsage', () => {
     const other = fresh('other-vault')
     expect((await loadUsage(well, other)).size).toBe(0)
     expect((await loadUsage(well, fixture)).size).toBeGreaterThan(0)
+  })
+
+  it('only serves path-only rows after a verified rescan', async () => {
+    const vault = vaultCopy()
+    const well = fresh('well')
+    const db = join(well, 'well.db')
+    expect((await scanTalkUsage(well, vault)).status).toBe('ok')
+    await run(db, "UPDATE talk_usage_meta SET key = 'legacy_fixture' WHERE key = 'vault_identity'")
+    const meta = await query<{ key: string; value: string }>(db, 'SELECT key, value FROM talk_usage_meta')
+    expect(meta).toContainEqual({ key: 'vault_root', value: vault })
+    expect(meta.some((row) => row.key === 'vault_identity')).toBe(false)
+    expect(await query(db, 'SELECT image_id FROM talk_image_use')).toHaveLength(8)
+    expect((await loadUsage(well, vault)).size).toBe(0)
+    expect(await query(db, 'SELECT key, value FROM talk_usage_meta')).toEqual(meta)
+    expect(await scanTalkUsage(well, vault, () => false)).toMatchObject({ reason: 'superseded' })
+    expect((await loadUsage(well, vault)).size).toBe(0)
+    expect((await scanTalkUsage(well, vault)).status).toBe('ok')
+    expect((await loadUsage(well, vault)).size).toBe(7)
   })
 
   it('keeps the previous snapshot when the vault is missing or renamed', async () => {
@@ -273,6 +294,30 @@ describe('scanTalkUsage', () => {
 })
 
 describe('the replacement script', () => {
+  it('rolls back both the vault binding and the new rows when recording the binding fails', async () => {
+    const vault = vaultCopy()
+    const replacement = vaultCopy()
+    const well = fresh('well')
+    const db = join(well, 'well.db')
+    expect((await scanTalkUsage(well, vault)).status).toBe('ok')
+    const rows = await query(db, 'SELECT * FROM talk_image_use')
+    const meta = await query(db, 'SELECT * FROM talk_usage_meta')
+    await runScript(db, `CREATE TRIGGER refuse_binding BEFORE INSERT ON talk_usage_meta
+      WHEN NEW.key = 'vault_identity' BEGIN SELECT RAISE(ABORT, 'fixture refuses binding'); END;`)
+    const outline = join(replacement, 'garden-talk', 'garden-talk-outline.md')
+    writeFileSync(outline, '# Replacement talk\n')
+    renameSync(vault, vault + '-previous')
+    renameSync(replacement, vault)
+
+    expect(await scanTalkUsage(well, vault)).toMatchObject({ reason: 'write-failed', detail: expect.stringContaining('fixture refuses binding') })
+    expect(await query(db, 'SELECT * FROM talk_image_use')).toEqual(rows)
+    expect(await query(db, 'SELECT * FROM talk_usage_meta')).toEqual(meta)
+    expect((await loadUsage(well, vault)).size).toBe(0)
+    renameSync(vault, replacement)
+    renameSync(vault + '-previous', vault)
+    expect((await loadUsage(well, vault)).size).toBe(7)
+  })
+
   it('rolls back everything when a statement in the transaction fails (-bail)', async () => {
     const well = fresh('well')
     await scanTalkUsage(well, fixture)
