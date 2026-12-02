@@ -33,7 +33,7 @@ export type DeckMetaIndex = Record<string, DeckMeta>
 // (config.json `ownerNames`, default = the OS account's names; see owners.ts). Recomputed here from
 // the raw PPTX fields rather than trusting the pipeline's stamped `ownership`, which ppt-archive's
 // tools/ownership.py derives from hardcoded names; the stamp is used only when both fields are absent.
-let memo: { archiveRoot: string; index: DeckMetaIndex } | null = null // in-memory deck index
+let memo: { archiveRoot: string; extractedIdentity: string; index: DeckMetaIndex } | null = null // in-memory deck index
 let ownerNames: string[] | null = null
 let ownerKey = ''
 let isMine: OwnerMatcher = () => false
@@ -159,11 +159,20 @@ function isDeckMetaIndex(value: unknown): value is DeckMetaIndex {
     (row.ownership === 'mine' || row.ownership === 'others' || row.ownership === 'unknown'))
 }
 
-const CACHE_VERSION = 4 // bumped: ownership recomputed from configurable owner names (cache keyed by them)
+const CACHE_VERSION = 5 // the derived index belongs to one physical extracted directory
 const CACHE_FILENAME = 'deck-meta-cache.json'
 
 function extractedRoot(archiveRoot: string): string {
   return join(archiveRoot, 'extracted')
+}
+
+function extractedIdentity(archiveRoot: string): string | null {
+  try {
+    const stat = statSync(extractedRoot(archiveRoot), { bigint: true })
+    return stat.isDirectory() ? `${stat.dev}:${stat.ino}` : null
+  } catch {
+    return null
+  }
 }
 
 function scanDeckMeta(archiveRoot: string): { index: DeckMetaIndex; newestMtimeMs: number } {
@@ -252,31 +261,38 @@ export function invalidateDeckMeta(cacheDir: string): void {
 /** Load the deck-meta index, cached on disk (mtime-invalidated) + in memory. */
 export function loadDeckMeta(archiveRoot: string, cacheDir: string): DeckMetaIndex {
   ensureOwners()
-  if (memo && memo.archiveRoot === archiveRoot) return memo.index
+  const identity = extractedIdentity(archiveRoot)
+  if (!identity) {
+    memo = null
+    return {}
+  }
+  if (memo?.archiveRoot === archiveRoot && memo.extractedIdentity === identity) return memo.index
   const cachePath = join(cacheDir, CACHE_FILENAME)
   try {
     const cached: unknown = JSON.parse(readFileSync(cachePath, 'utf8'))
     if (isRecord(cached) && cached.version === CACHE_VERSION && cached.archiveRoot === archiveRoot &&
-        cached.owners === ownerKey && typeof cached.newestMtimeMs === 'number' && Number.isFinite(cached.newestMtimeMs) &&
-        isDeckMetaIndex(cached.index) && currentNewestMtime(archiveRoot) <= cached.newestMtimeMs) {
-      memo = { archiveRoot, index: cached.index }
+        cached.extractedIdentity === identity && cached.owners === ownerKey && typeof cached.newestMtimeMs === 'number' &&
+        Number.isFinite(cached.newestMtimeMs) && isDeckMetaIndex(cached.index) &&
+        currentNewestMtime(archiveRoot) <= cached.newestMtimeMs && extractedIdentity(archiveRoot) === identity) {
+      memo = { archiveRoot, extractedIdentity: identity, index: cached.index }
       return cached.index
     }
   } catch {
     /* no/stale cache → rescan */
   }
   const scanned = scanDeckMeta(archiveRoot)
+  if (extractedIdentity(archiveRoot) !== identity) return scanned.index
   try {
     mkdirSync(cacheDir, { recursive: true })
     writeFileSync(
       cachePath,
-      JSON.stringify({ version: CACHE_VERSION, newestMtimeMs: scanned.newestMtimeMs, archiveRoot, owners: ownerKey, index: scanned.index }),
+      JSON.stringify({ version: CACHE_VERSION, newestMtimeMs: scanned.newestMtimeMs, archiveRoot, extractedIdentity: identity, owners: ownerKey, index: scanned.index }),
       'utf8'
     )
   } catch {
     /* best-effort cache */
   }
-  memo = { archiveRoot, index: scanned.index }
+  memo = { archiveRoot, extractedIdentity: identity, index: scanned.index }
   return scanned.index
 }
 
