@@ -15,7 +15,7 @@ import {
 } from 'node:fs'
 import { join, dirname, extname, basename } from 'node:path'
 import sharp from 'sharp'
-import { query, run, safeFtsQuery } from './sqlite'
+import { query, run, runScript, safeFtsQuery, sqlString } from './sqlite'
 
 export function wellRoot(archiveRoot: string, override?: string | null): string {
   return override || join(archiveRoot, 'well')
@@ -137,13 +137,15 @@ async function upsert(
   root: string,
   rec: { id: string; slug: string; ext: string; relPath: string; storeRoot: string; source: string; tags: string; notes: string; ocr: string }
 ): Promise<void> {
-  await run(wellDb(root), 'DELETE FROM well_fts WHERE id = ?', [rec.id])
-  await run(
-    wellDb(root),
-    `INSERT INTO well_fts (id, slug, ext, rel_path, root, source, tags, notes, ocr_text, added_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-    [rec.id, rec.slug, rec.ext, rec.relPath, rec.storeRoot, rec.source, rec.tags, rec.notes, rec.ocr, nowIso()]
-  )
+  const values = [rec.id, rec.slug, rec.ext, rec.relPath, rec.storeRoot,
+    rec.source, rec.tags, rec.notes, rec.ocr, nowIso()].map(sqlString)
+  await runScript(wellDb(root), `
+    BEGIN IMMEDIATE;
+    DELETE FROM well_fts WHERE id = ${sqlString(rec.id)};
+    INSERT INTO well_fts (id, slug, ext, rel_path, root, source, tags, notes, ocr_text, added_at)
+      VALUES (${values.join(', ')});
+    COMMIT;
+  `)
 }
 
 type Ingested = {
