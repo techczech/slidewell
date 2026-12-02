@@ -9,9 +9,9 @@
  */
 import { join, relative, dirname, resolve, sep } from 'node:path'
 import { randomBytes } from 'node:crypto'
-import { closeSync, existsSync, linkSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, renameSync, rmSync, writeSync } from 'node:fs'
+import { closeSync, existsSync, linkSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeSync } from 'node:fs'
 import { makeR2, r2KeyFor, type R2Settings, type R2Creds } from './r2'
-import { folderUnderRoots, makeableUnderRoots, plainWritePath } from './swarchive-guard'
+import { folderUnderRoots, makeableUnderRoots, plainWritePath, writableParentUnderRoots } from './swarchive-guard'
 
 export type StoreName = 'archive' | 'others' | 'well'
 
@@ -57,6 +57,15 @@ function removeQuietly(path: string): void {
   }
 }
 
+function directoryIdentity(path: string): string | null {
+  try {
+    const info = statSync(path, { bigint: true })
+    return info.isDirectory() ? `${info.dev}:${info.ino}` : null
+  } catch {
+    return null
+  }
+}
+
 /**
  * Fetch one object from R2 into destAbs (creating parent dirs). Returns true on success.
  * A destAbs that is relative or has a '..' segment is refused before anything is fetched or touched
@@ -71,15 +80,22 @@ function removeQuietly(path: string): void {
 export async function fetchFromR2(cfg: R2Settings, creds: R2Creds, key: string, destAbs: string, roots: string[]): Promise<boolean> {
   const dest = plainWritePath(destAbs)
   if (dest === null) return false
+  const dir = dirname(dest)
+  const parent = writableParentUnderRoots(dir, roots)
+  const parentIdentity = parent && directoryIdentity(parent)
+  if (!parentIdentity || !parent) return false
   let tmp: string | null = null
+  let stageDirectory: string | null = null
+  const mayPublish = () => directoryIdentity(parent) === parentIdentity &&
+    directoryIdentity(dir) === stageDirectory && folderUnderRoots(dir, roots)
   try {
     const resp = await makeR2(cfg, creds).get(key)
     if (!resp.ok) return false
     const bytes = Buffer.from(await resp.arrayBuffer())
-    const dir = dirname(dest)
-    if (!makeableUnderRoots(dir, roots)) return false
+    if (directoryIdentity(parent) !== parentIdentity || !makeableUnderRoots(dir, roots)) return false
     mkdirSync(dir, { recursive: true })
-    if (!folderUnderRoots(dir, roots)) return false
+    stageDirectory = directoryIdentity(dir)
+    if (!stageDirectory || !mayPublish()) return false
     // not a media extension, so a leftover is never uploaded by syncDirToR2
     const name = join(dir, `.sw-${randomBytes(8).toString('hex')}.part`)
     const fd = openSync(name, 'wx')
@@ -89,7 +105,7 @@ export async function fetchFromR2(cfg: R2Settings, creds: R2Creds, key: string, 
     } finally {
       closeSync(fd)
     }
-    if (!folderUnderRoots(dir, roots)) return false
+    if (!mayPublish()) return false
     try {
       linkSync(tmp, dest)
       return true
@@ -97,7 +113,7 @@ export async function fetchFromR2(cfg: R2Settings, creds: R2Creds, key: string, 
       const code = (error as NodeJS.ErrnoException).code
       const renameOnly = code === 'ENOTSUP' || code === 'EOPNOTSUPP' || code === 'ENOSYS' || code === 'EPERM'
       if (code !== 'EEXIST' && !renameOnly) throw error
-      if (!folderUnderRoots(dir, roots)) return false
+      if (!mayPublish()) return false
       const local = lstatSync(dest, { throwIfNoEntry: false })
       if (local) return local.isFile()
       if (!renameOnly) return false
@@ -108,7 +124,7 @@ export async function fetchFromR2(cfg: R2Settings, creds: R2Creds, key: string, 
   } catch {
     return false
   } finally {
-    if (tmp) removeQuietly(tmp)
+    if (tmp && directoryIdentity(dir) === stageDirectory) removeQuietly(tmp)
   }
 }
 
