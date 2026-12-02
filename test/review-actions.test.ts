@@ -661,3 +661,37 @@ it('keeps both saved halves of a Review action when Undo cannot restore its answ
     db.close()
   }
 })
+
+it('restores a nonempty prior decision and its complete answer mark', async () => {
+  expect((await svc.act('hd2', 'keep')).ok).toBe(true)
+  const decisionBefore = decision('hd2')
+  const db = new DatabaseSync(join(well, 'triage.db'))
+  try {
+    const mark = () => db.prepare("SELECT answer, answered_at, answered_picture FROM sorter_proposals WHERE hash = 'hd2'").get()
+    const markBefore = mark()
+    expect(markBefore).toMatchObject({ answer: 'keep' })
+    expect(decisionBefore).toBeDefined()
+    clock += 1000
+    const thrown = await svc.act('hd2', 'throwaway')
+    expect(thrown.ok).toBe(true)
+    expect(await svc.undo()).toMatchObject({ ok: true, undoId: thrown.undoId })
+    expect(decision('hd2')).toEqual(decisionBefore)
+    expect(mark()).toEqual(markBefore)
+  } finally {
+    db.close()
+  }
+})
+
+it('keeps the permanent Bin marker and its answer if it lands before Undo', async () => {
+  expect((await svc.act('hd2', 'throwaway')).ok).toBe(true)
+  const db = new DatabaseSync(join(well, 'triage.db'))
+  try {
+    db.exec("UPDATE triage_decisions SET state = 'emptied' WHERE hash = 'hd2'")
+    const before = proposal('hd2')
+    expect(await svc.undo()).toMatchObject({ ok: false, hash: 'hd2' })
+    expect(decision('hd2')?.state).toBe('emptied')
+    expect(proposal('hd2')).toEqual(before)
+  } finally {
+    db.close()
+  }
+})
