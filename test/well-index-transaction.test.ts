@@ -48,3 +48,31 @@ it('preserves the prior searchable well row when SQLite refuses its replacement'
   expect(readFileSync(first)).toEqual(bytes)
   expect(readFileSync(second)).toEqual(bytes)
 })
+
+it('keeps one searchable FTS row through concurrent reimports of an existing copy', async () => {
+  const { archive, well, first, second, bytes } = await fixture()
+  const accented = join(dirname(second), "l'été invention.mp4")
+  writeFileSync(accented, bytes)
+  const initial = await ingestScreenshot(archive, well, first)
+  expect(initial).not.toBeNull()
+
+  const repeated = await Promise.all([
+    ingestScreenshot(archive, well, second),
+    ingestScreenshot(archive, well, second)
+  ])
+  expect(repeated).toEqual([
+    expect.objectContaining({ id: initial?.id, created: false }),
+    expect.objectContaining({ id: initial?.id, created: false })
+  ])
+  expect(await searchWell(well, 'second')).toEqual([
+    expect.objectContaining({ id: initial?.id, notes: 'Captured file: second.mp4' })
+  ])
+
+  await ingestScreenshot(archive, well, accented)
+  const rows = await searchWell(well, 'invention')
+  expect(rows).toEqual([
+    expect.objectContaining({ id: initial?.id, notes: "Captured file: l'été invention.mp4" })
+  ])
+  expect(await searchWell(well, 'second')).toEqual([])
+  expect(readFileSync(join(well, rows[0].rel_path))).toEqual(bytes)
+})
