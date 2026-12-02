@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto'
-import { constants as fsc, existsSync, lstatSync, promises as fsp, statSync } from 'node:fs'
+import { constants as fsc, existsSync, lstatSync, promises as fsp, realpathSync, statSync } from 'node:fs'
 import type { FileHandle } from 'node:fs/promises'
 import { join, relative, extname, basename, dirname } from 'node:path'
 import { query, run, runScript, sqlString } from './sqlite'
@@ -242,8 +242,6 @@ async function scanTriageSourceNow(
   if (opts.canStart?.() === false || opts.isCurrent?.() === false) return skipped
   if (!existsSync(sourceRoot)) return { indexed: 0, total: 0, offline: 0 }
   const excludeDir = opts.excludeDir ?? null
-  const db = triageDb(wellRoot)
-
   // Phase 0 — enumerate (stat only). The primary Triage subtree is never entered from another source.
   const settledBefore = Date.now() - CAPTURE_SETTLE_MS
   const walked: string[] = []
@@ -283,10 +281,12 @@ async function scanTriageSourceNow(
     wellRoot,
     files.map((f) => JSON.stringify([f.rel, f.size, f.mtime, f.offline])).sort()
   ])).digest('hex')
-  if (opts.onlyChanged && listing && listing.fingerprint === fingerprint && existsSync(db)) return skipped
+  if (opts.onlyChanged && listing && listing.fingerprint === fingerprint && existsSync(triageDb(wellRoot))) return skipped
 
   onProgress?.(`found ${files.length} media files — reading…`)
   await ensureTriage(wellRoot)
+  const physicalWell = realpathSync.native(wellRoot)
+  const db = triageDb(physicalWell)
   // The row's original mtime remains its capture date. The observation supplies the
   // metadata of the file at its current location, including across process restarts.
   const prior = await query<ScanRow>(db, `SELECT t.rowid, t.hash, t.source, t.rel_path, t.scanned_at, t.offline,
@@ -426,9 +426,9 @@ async function scanTriageSourceNow(
     let posterRel = ''
     if (contentHash) {
       if (f.kind === 'video') {
-        const posterAbs = join(postersDir(wellRoot), `${hash}.jpg`)
+        const posterAbs = join(postersDir(physicalWell), `${hash}.jpg`)
         if (existsSync(posterAbs) || (await makePoster(f.abs, posterAbs))) {
-          posterRel = relative(wellRoot, posterAbs)
+          posterRel = relative(physicalWell, posterAbs)
           ocr = await ocrImage(archiveRoot, posterAbs)
         }
       } else {
