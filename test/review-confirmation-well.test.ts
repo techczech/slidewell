@@ -14,18 +14,18 @@ afterEach(() => {
 
 const hash = 'invented'
 const at = '2026-10-20T12:00:00.000Z'
-async function seedWell() {
+async function seedWell(answered = true) {
   const root = mkdtempSync(join(tmpdir(), 'sw-review-confirmation-'))
   roots.push(root)
   await ensureTriage(root)
   const sorter = new SorterStore(root)
   try {
     sorter.writeProposals([{ hash, proposal: 'doubtful', confidence: 0.6, pKeep: 0.5, reason: 'Fixture', rule: null }], 'fixture', null)
-    sorter.setAnswer(hash, { answer: 'throwaway', answeredAt: at, picture: 'missing' })
+    if (answered) sorter.setAnswer(hash, { answer: 'throwaway', answeredAt: at, picture: 'missing' })
   } finally {
     sorter.close()
   }
-  await putTriageDecision(root, hash, { state: 'excluded', decidedAt: at, wellId: null })
+  if (answered) await putTriageDecision(root, hash, { state: 'excluded', decidedAt: at, wellId: null })
   return root
 }
 
@@ -78,4 +78,29 @@ it('requires a new confirmation after replacing the well at the same path', asyn
   expect(await svc.emptyBin(after.token!)).toMatchObject({ ok: true, emptied: 1 })
   expect(await getTriageDecision(first, hash)).toMatchObject({ state: 'emptied' })
   expect(await getTriageDecision(parked, hash)).toMatchObject({ state: 'excluded', decidedAt: at })
+})
+
+it.each(['Empty Bin', 'rescue blind answers'] as const)('valid %s leaves an Undo for the same hash in another well', async action => {
+  const first = await seedWell(false)
+  const other = await seedWell()
+  let current = first
+  const svc = new ReviewService({
+    wellRoot: () => current, archiveRoot: () => current, sourceRoot: () => null,
+    thumbUrl: () => null, now: () => Date.parse('2026-12-02T10:00:00.000Z')
+  })
+  const previous = await svc.act(hash, 'throwaway')
+  expect(previous.ok).toBe(true)
+
+  current = other
+  const outcome = action === 'Empty Bin'
+    ? await svc.emptyBin((await svc.piles()).bin.token!)
+    : await svc.rescueBlind((await svc.blindAnswers()).token)
+  expect(outcome.ok).toBe(true)
+  const otherAfter = await getTriageDecision(other, hash)
+
+  current = first
+  expect((await svc.overview()).canUndo).toBe(true)
+  expect(await svc.undo()).toMatchObject({ ok: true, undoId: previous.undoId })
+  expect(await getTriageDecision(first, hash)).toBeNull()
+  expect(await getTriageDecision(other, hash)).toEqual(otherAfter)
 })
