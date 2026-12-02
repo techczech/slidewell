@@ -168,6 +168,8 @@ export interface ScanOptions {
   previousSources?: readonly string[]
   /** The safety net can stop after enumerating unchanged files. */
   onlyChanged?: boolean
+  /** Check the captured source authority when this scan acquires the shared queue. */
+  canStart?: () => boolean
   /** A queued safety-net scan may outlive its source configuration. */
   isCurrent?: () => boolean
   /** CleanShot's own name template (cleanshot-folder.ts): Desktop names, date, app and window. */
@@ -237,7 +239,7 @@ async function scanTriageSourceNow(
   opts: ScanOptions
 ): Promise<ScanResult> {
   const skipped = { indexed: 0, total: 0, offline: 0, skipped: true } as const
-  if (opts.isCurrent?.() === false) return skipped
+  if (opts.canStart?.() === false || opts.isCurrent?.() === false) return skipped
   if (!existsSync(sourceRoot)) return { indexed: 0, total: 0, offline: 0 }
   const excludeDir = opts.excludeDir ?? null
   const db = triageDb(wellRoot)
