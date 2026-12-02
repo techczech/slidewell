@@ -7,8 +7,11 @@
  * or the archive registry — this is a distinct verb from `ingest` (which catalogues into Core A).
  */
 import { execFile } from 'node:child_process'
-import { mkdtempSync, mkdirSync, readdirSync, existsSync, readFileSync, writeFileSync, copyFileSync, rmSync } from 'node:fs'
-import { join, basename } from 'node:path'
+import {
+  accessSync, chmodSync, constants, lstatSync, mkdtempSync, mkdirSync, readdirSync, existsSync,
+  readFileSync, renameSync, writeFileSync, copyFileSync, rmSync, type BigIntStats
+} from 'node:fs'
+import { join, basename, dirname } from 'node:path'
 import { tmpdir } from 'node:os'
 import { runPythonStep } from './ingest'
 import { sqlite3Binary } from './archive'
@@ -72,6 +75,29 @@ function readOcrText(mediaDbPath: string): Promise<Record<string, string>> {
 
 function today(): string {
   return new Date().toISOString().slice(0, 10)
+}
+
+function outputRevision(stat: BigIntStats | undefined): string | null {
+  return stat ? [stat.dev, stat.ino, stat.size, stat.mtimeNs, stat.ctimeNs].join(':') : null
+}
+
+function writeConvertedText(filename: string, contents: string): void {
+  const stat = () => lstatSync(filename, { bigint: true, throwIfNoEntry: false })
+  const before = stat()
+  if (before) {
+    if (!before.isFile()) throw new Error('conversion output is not a regular file')
+    accessSync(filename, constants.W_OK)
+  }
+  const stage = mkdtempSync(join(dirname(filename), '.slidewell-convert-'))
+  try {
+    const ready = join(stage, 'output')
+    writeFileSync(ready, contents, { encoding: 'utf8', flag: 'wx', flush: true })
+    if (before) chmodSync(ready, Number(before.mode & 0o777n))
+    if (outputRevision(stat()) !== outputRevision(before)) throw new Error(CONVERSION_DESTINATION_CHANGED)
+    renameSync(ready, filename)
+  } finally {
+    rmSync(stage, { recursive: true, force: true })
+  }
 }
 
 export async function convertPptxToOutline(opts: ConvertOpts, onLine: (s: string) => void): Promise<ConvertResult> {
@@ -140,8 +166,8 @@ export async function convertPptxToOutline(opts: ConvertOpts, onLine: (s: string
     mkdirSync(join(opts.outDir, 'assets'), { recursive: true })
     const titleMatch = /\ntitle: "(.*)"/.exec(markdown)
     const title = titleMatch ? titleMatch[1] : slug
-    writeFileSync(join(opts.outDir, `${slug}-outline.md`), markdown, 'utf8')
-    writeFileSync(join(opts.outDir, `${slug}-abstract.md`), buildAbstract({ title, sourcePptx: basename(opts.pptxPath), date: today() }), 'utf8')
+    writeConvertedText(join(opts.outDir, `${slug}-outline.md`), markdown)
+    writeConvertedText(join(opts.outDir, `${slug}-abstract.md`), buildAbstract({ title, sourcePptx: basename(opts.pptxPath), date: today() }))
 
     let copied = 0
     for (const src of assets) {
