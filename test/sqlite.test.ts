@@ -1,5 +1,5 @@
 import { afterAll, expect, it } from 'vitest'
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { query, runScript } from '../src/main/sqlite'
@@ -24,17 +24,18 @@ it('uses an existing empty database and preserves its contents on later opens', 
   expect(await query(db, 'SELECT name FROM items ORDER BY rowid')).toEqual([{ name: 'first' }, { name: 'second' }])
 })
 
-it('refuses a linked parent after leaving an empty database in its target', async () => {
+it('refuses a linked parent without creating a database or changing existing bytes', async () => {
   const target = join(scratch, 'linked-parent-target')
   mkdirSync(target)
   const alias = join(scratch, 'linked-parent')
   symlinkSync(target, alias, 'dir')
-  expect(readdirSync(target)).toEqual([])
+  const otherFile = join(target, 'kept.txt')
+  writeFileSync(otherFile, 'original fixture bytes')
 
   await expect(runScript(join(alias, 'stray.db'), 'CREATE TABLE items (name TEXT);')).rejects.toThrow()
 
-  expect(readdirSync(target)).toEqual(['stray.db'])
-  expect(statSync(join(target, 'stray.db')).size).toBe(0)
+  expect(readdirSync(target)).toEqual(['kept.txt'])
+  expect(readFileSync(otherFile, 'utf8')).toBe('original fixture bytes')
 })
 
 it('refuses live and dangling database symlinks without writing through them', async () => {

@@ -4,7 +4,8 @@
  * (numbers verified finite; strings single-quote-escaped) so user input is data, never syntax.
  */
 import { execFile } from 'node:child_process'
-import { closeSync, constants, existsSync, lstatSync, openSync } from 'node:fs'
+import { closeSync, constants, existsSync, lstatSync, openSync, realpathSync } from 'node:fs'
+import { dirname } from 'node:path'
 
 export function sqlite3Bin(): string {
   return existsSync('/usr/bin/sqlite3') ? '/usr/bin/sqlite3' : 'sqlite3'
@@ -67,6 +68,8 @@ export async function run(dbPath: string, sql: string, params: Array<string | nu
 }
 
 function ensureScriptDatabase(dbPath: string): void {
+  const parent = dirname(dbPath)
+  if (realpathSync(parent) !== parent) throw new Error(`SQLite database parent is not canonical: ${parent}`)
   // Some sqlite3 versions refuse to create a missing file with -nofollow.
   let fd: number
   try {
