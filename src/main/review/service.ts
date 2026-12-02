@@ -62,7 +62,7 @@ export type ReviewDeps = {
   download?: DownloadLoopDeps['download']
   downloadTimeoutMs?: number
   /** Record a file's state on its scan row; default triage.ts setTriageOffline. */
-  setOffline?: (wellRoot: string, rowSource: string, relPath: string, offline: boolean) => unknown
+  setOffline?: (wellRoot: string, rowSource: string, relPath: string, offline: boolean, hash: string) => unknown
   /** Progress of Download them, after each file (index.ts sends it to the window). */
   downloadProgress?: (p: ReviewDownloadProgress) => void
   /** Download them brought files onto this Mac (re-list Triage, poke picture search). Not an answer. */
@@ -388,7 +388,7 @@ export class ReviewService {
           timeoutMs: this.deps.downloadTimeoutMs,
           setOffline: (t, offline) => {
             if (well && sameReviewWell(well, checkedReviewWell(well.path))) {
-              setOffline(well.path, t.rowSource, t.relPath, offline)
+              setOffline(well.path, t.rowSource, t.relPath, offline, t.hash)
             }
           }
         },
