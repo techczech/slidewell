@@ -1,5 +1,5 @@
 import type { Dialog } from 'electron'
-import { readdirSync, rmSync } from 'fs'
+import { lstatSync, readdirSync, realpathSync, rmSync } from 'fs'
 import { join } from 'path'
 import { archiveResults, listDecks, searchImages, type SearchFilters } from './archive'
 import { invalidateDeckMeta } from './deckmeta'
@@ -23,6 +23,23 @@ interface Dependencies {
 
 export function install(deps: Dependencies): void {
   const { appHandle, dialog, archiveRoot, archiveAvailable, othersArchiveRootResolved, othersArchiveAvailable, readConfig, writeConfig, cacheDir, python, sendConvertLine } = deps
+  function checkedDeletionRoot(root: string) {
+    try {
+      const path = realpathSync.native(root)
+      if (foldersOverlap(path, archiveRoot())) return undefined
+      const stat = lstatSync(path, { bigint: true })
+      if (stat.isDirectory()) return { path, device: stat.dev, inode: stat.ino }
+    } catch {
+      return undefined
+    }
+    return undefined
+  }
+
+  function deletionStillApproved(approved: NonNullable<ReturnType<typeof checkedDeletionRoot>>): boolean {
+    const current = checkedDeletionRoot(othersArchiveRootResolved())
+    return current?.path === approved.path && current.device === approved.device && current.inode === approved.inode
+  }
+
   // --- Others' Library (Scenario A, ADR-0031): a separate store for other people's decks ---
   appHandle('settings:choose-others-folder', async () => {
     const r = await dialog.showOpenDialog({ properties: ['openDirectory', 'createDirectory'] })
@@ -39,7 +56,8 @@ export function install(deps: Dependencies): void {
   // Purge the whole Others' Library (its built store only) — never touches the personal archive.
   appHandle('settings:clear-others-library', async () => {
     const root = othersArchiveRootResolved()
-    if (foldersOverlap(root, archiveRoot())) return { ok: false }
+    const approved = checkedDeletionRoot(root)
+    if (!approved) return { ok: false }
     const res = await dialog.showMessageBox({
       type: 'warning',
       buttons: ['Cancel', 'Clear it'],
@@ -49,8 +67,9 @@ export function install(deps: Dependencies): void {
       detail: `Deletes everything imported into ${root}. Your own archive is untouched.`
     })
     if (res.response !== 1) return { ok: false, cancelled: true }
+    if (!deletionStillApproved(approved)) return { ok: false }
     for (const sub of ['extracted', 'registry', 'media-store']) {
-      try { rmSync(join(root, sub), { recursive: true, force: true }) } catch { /* best-effort */ }
+      try { rmSync(join(approved.path, sub), { recursive: true, force: true }) } catch { /* best-effort */ }
     }
     return { ok: true }
   })
@@ -60,7 +79,8 @@ export function install(deps: Dependencies): void {
   // Scoped to the Others' Library only — never the personal archive.
   appHandle('others:delete-matching', async (_e, query: string, filters: SearchFilters) => {
     const root = othersArchiveRootResolved()
-    if (!othersArchiveAvailable()) return { ok: false, deleted: 0 }
+    const approved = checkedDeletionRoot(root)
+    if (!approved || !othersArchiveAvailable()) return { ok: false, deleted: 0 }
     const f: SearchFilters = { ...filters, owner: 'all', library: 'others' }
     // Decks matching the deck-level filters; narrowed to those with matching content when there's free text.
     const ids = new Set<string>()
@@ -98,32 +118,33 @@ export function install(deps: Dependencies): void {
       detail: 'Removed from this separate store only — your own archive and the source files are untouched.'
     })
     if (res.response !== 1) return { ok: false, cancelled: true }
+    if (!deletionStillApproved(approved)) return { ok: false, deleted: 0 }
     for (const id of idList) {
       try {
-        rmSync(join(root, 'extracted', id), { recursive: true, force: true })
+        rmSync(join(approved.path, 'extracted', id), { recursive: true, force: true })
       } catch {
         /* best-effort */
       }
     }
     // Rebuild the index from what's left (registry/media-store are derived, so wipe + reindex).
     try {
-      rmSync(join(root, 'registry'), { recursive: true, force: true })
+      rmSync(join(approved.path, 'registry'), { recursive: true, force: true })
     } catch {
       /* */
     }
     try {
-      rmSync(join(root, 'media-store'), { recursive: true, force: true })
+      rmSync(join(approved.path, 'media-store'), { recursive: true, force: true })
     } catch {
       /* */
     }
     let remaining = 0
     try {
-      remaining = readdirSync(join(root, 'extracted')).length
+      remaining = readdirSync(join(approved.path, 'extracted')).length
     } catch {
       remaining = 0
     }
     if (remaining > 0 && archiveAvailable()) {
-      await runIngest({ engineRoot: archiveRoot(), dataRoot: root, python: python(), mode: 'reindex' }, sendConvertLine)
+      await runIngest({ engineRoot: archiveRoot(), dataRoot: approved.path, python: python(), mode: 'reindex' }, sendConvertLine)
     }
     invalidateDeckMeta(cacheDir()) // the deck set changed; drop the cached index so search reflects it
     return { ok: true, deleted: idList.length }
