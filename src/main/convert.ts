@@ -8,7 +8,7 @@
  */
 import { execFile } from 'node:child_process'
 import {
-  accessSync, chmodSync, constants, lstatSync, mkdtempSync, mkdirSync, readdirSync, existsSync,
+  accessSync, chmodSync, closeSync, constants, fsyncSync, lstatSync, mkdtempSync, mkdirSync, openSync, readdirSync, existsSync,
   readFileSync, renameSync, writeFileSync, copyFileSync, rmSync, type BigIntStats
 } from 'node:fs'
 import { join, basename, dirname } from 'node:path'
@@ -81,7 +81,7 @@ function outputRevision(stat: BigIntStats | undefined): string | null {
   return stat ? [stat.dev, stat.ino, stat.size, stat.mtimeNs, stat.ctimeNs].join(':') : null
 }
 
-function writeConvertedText(filename: string, contents: string): void {
+function publishConvertedOutput(filename: string, write: (ready: string) => void): void {
   const stat = () => lstatSync(filename, { bigint: true, throwIfNoEntry: false })
   const before = stat()
   if (before) {
@@ -91,13 +91,27 @@ function writeConvertedText(filename: string, contents: string): void {
   const stage = mkdtempSync(join(dirname(filename), '.slidewell-convert-'))
   try {
     const ready = join(stage, 'output')
-    writeFileSync(ready, contents, { encoding: 'utf8', flag: 'wx', flush: true })
+    write(ready)
     if (before) chmodSync(ready, Number(before.mode & 0o777n))
     if (outputRevision(stat()) !== outputRevision(before)) throw new Error(CONVERSION_DESTINATION_CHANGED)
     renameSync(ready, filename)
   } finally {
     rmSync(stage, { recursive: true, force: true })
   }
+}
+
+function writeConvertedText(filename: string, contents: string): void {
+  publishConvertedOutput(filename, (ready) => {
+    writeFileSync(ready, contents, { encoding: 'utf8', flag: 'wx', flush: true })
+  })
+}
+
+function copyConvertedAsset(from: string, to: string): void {
+  publishConvertedOutput(to, (ready) => {
+    copyFileSync(from, ready, constants.COPYFILE_EXCL)
+    const fd = openSync(ready, 'r')
+    try { fsyncSync(fd) } finally { closeSync(fd) }
+  })
 }
 
 export async function convertPptxToOutline(opts: ConvertOpts, onLine: (s: string) => void): Promise<ConvertResult> {
@@ -175,7 +189,7 @@ export async function convertPptxToOutline(opts: ConvertOpts, onLine: (s: string
       const to = join(opts.outDir, 'assets', basename(src))
       try {
         if (existsSync(from)) {
-          copyFileSync(from, to)
+          copyConvertedAsset(from, to)
           copied++
         } else {
           onLine(`⚠ media missing, reference kept: ${src}`)
