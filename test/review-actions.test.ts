@@ -1,7 +1,7 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest'
 import { DatabaseSync } from 'node:sqlite'
 import { createHash } from 'node:crypto'
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import sharp from 'sharp'
@@ -583,4 +583,30 @@ describe('the sorter cannot write his decisions', () => {
       expect(text, f).not.toMatch(/putTriageDecision|setTriageDecision|promoteTriageHashes|importSelectedTriage/)
     }
   })
+})
+
+it('preserves a different well’s decision and sorter answer when Review tries an old undo', async () => {
+  expect(await svc.act('hd2', 'throwaway')).toMatchObject({ ok: true })
+  const originalWell = well
+  const original = decision('hd2')
+  const other = join(work, 'other-well')
+  mkdirSync(other)
+  copyFileSync(join(originalWell, 'triage.db'), join(other, 'triage.db'))
+  const time = new Date(T0 + DAY).toISOString()
+  await putTriageDecision(other, 'hd2', { state: 'selected', decidedAt: time, wellId: null })
+  const sorter = new SorterStore(other)
+  try {
+    sorter.setAnswer('hd2', { answer: 'keep', answeredAt: time, picture: 'ok' })
+  } finally {
+    sorter.close()
+  }
+
+  well = other
+  const undo = await svc.undo()
+  expect(decision('hd2')).toMatchObject({ state: 'selected', decided_at: time })
+  expect(proposal('hd2')).toMatchObject({ answer: 'keep', answered_at: time })
+  expect(undo).toMatchObject({ ok: false })
+
+  well = originalWell
+  expect(decision('hd2')).toEqual(original)
 })
