@@ -7,7 +7,7 @@ import { promises as fsp } from 'node:fs'
 import { execFileSync } from 'node:child_process'
 import { homedir } from 'node:os'
 import { join, relative } from 'node:path'
-import { dryRun, runImport, ledgerPath, readHashed, defaultIsOnlineOnly, type BacklogEnv } from '../src/main/backlog-import'
+import { dryRun, runImport, ledgerPath, readHashed, defaultIsOnlineOnly, type BacklogEnv, type FsOps } from '../src/main/backlog-import'
 import { parseLedger, STAGING_DIR } from '../src/main/backlog-plan'
 
 const SCRATCH_ROOT = join(homedir(), 'Library', 'Caches', 'slidewell-dev-13', 'vitest')
@@ -294,7 +294,7 @@ describe('backlog import (copy only) on scratch folders', () => {
   // injected downloader "downloads" it (restores the mode). No real iCloud or OneDrive is involved.
   describe('online-only sources are downloaded, then copied', () => {
     const SRC = (): string => join(env.cleanshotDir!, 'media_a', C1)
-    const dataless = (paths: string[], download: (p: string, o: { timeoutMs: number; signal?: AbortSignal }) => Promise<void>): BacklogEnv => {
+    const dataless = (paths: string[], download: FsOps['download']): BacklogEnv => {
       const offline = new Set(paths)
       for (const p of paths) chmodSync(p, 0o000)
       return {
@@ -511,6 +511,39 @@ describe('backlog import (copy only) on scratch folders', () => {
 
       expect(await runImport(await dryRun(env), env)).toMatchObject({ ok: true, copied: 4 })
       expect(readdirSync(original)).toEqual([])
+    })
+
+    it('keeps the verified bytes in the earlier staging folder when the watched path is replaced mid-copy', async () => {
+      const plan = await dryRun(env)
+      const original = join(root, 'Prior watched folder')
+      const before = tree(env.desktopDir)
+      let replaced = false
+      const movedWhileStaging: BacklogEnv = { ...env, ops: {
+        onSourceChunk() {
+          if (replaced) return
+          replaced = true
+          renameSync(W(), original)
+          mkdirSync(W())
+        },
+      } }
+      const result = await runImport(plan, movedWhileStaging)
+      expect(replaced).toBe(true)
+      expect(result).toMatchObject({ ok: false, copied: 0, failed: 4 })
+      expect(result.errors[0]).toMatch(/watched folder changed/)
+      expect(readdirSync(W())).toEqual([])
+      const previousStage = join(original, STAGING_DIR)
+      const names = readdirSync(previousStage)
+      expect(names).toHaveLength(1)
+      expect(readFileSync(join(previousStage, names[0]), 'utf8')).toBe('desk-1')
+      expect(tree(env.desktopDir)).toEqual(before)
+    })
+
+    it('accepts a different configured alias to the reviewed physical folder', async () => {
+      const alias = join(root, 'Watched alias')
+      symlinkSync(W(), alias)
+      const plan = await dryRun({ ...env, watchedFolder: alias })
+      expect(await runImport(plan, env)).toMatchObject({ ok: true, copied: 4 })
+      expect(readFileSync(W(D1), 'utf8')).toBe('desk-1')
     })
 
     it('a run refuses when the watched folder now resolves elsewhere than in the plan', async () => {
