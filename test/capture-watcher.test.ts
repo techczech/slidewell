@@ -11,7 +11,7 @@ import type { CaptureFolderStatus, TriageItem } from '../src/preload'
 const { watch, ocrImage, download, chooseFolder } = vi.hoisted(() => ({
   watch: vi.fn(),
   ocrImage: vi.fn(async () => ''),
-  download: vi.fn(async () => { throw new Error('Invented capture download refused') }),
+  download: vi.fn(async (_path: string): Promise<void> => { throw new Error('Invented capture download refused') }),
   chooseFolder: vi.fn()
 }))
 const app = new EventEmitter()
@@ -93,6 +93,16 @@ function writeCapture(filename: string, bytes = image, folder = source) {
   utimesSync(path, now, now)
 }
 
+function writePlaceholder(filename: string) {
+  writeCapture(filename, Buffer.alloc(0))
+  const path = join(source, filename)
+  truncateSync(path, 16_384)
+  const now = new Date()
+  utimesSync(path, now, now)
+  expect(statSync(path).blocks).toBe(0)
+  return path
+}
+
 async function triageItems() {
   const { items }: { items: TriageItem[] } = await handlers.get('triage:list')!(event, '', 'all')
   return items
@@ -142,7 +152,7 @@ describe('capture sources through the watcher, scanner and Triage IPC', () => {
   beforeEach(() => {
     vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] })
     vi.setSystemTime(new Date('2026-11-29T09:00:00Z'))
-    scratch = mkdtempSync(join(tmpdir(), 'capture-watcher-'))
+    scratch = mkdtempSync(join(disk.realpathSync.native(tmpdir()), 'capture-watcher-'))
     source = join(scratch, 'source')
     healthy = join(scratch, 'healthy')
     mkdirSync(source)
@@ -208,6 +218,53 @@ describe('capture sources through the watcher, scanner and Triage IPC', () => {
     expect(walk.mock.calls.map(([path]) => path)).not.toContain(source)
     expect(open.mock.calls.map(([path]) => path)).not.toContain(capture)
     expect(await rows()).toEqual([[healthy, 'blocker.png']])
+  })
+
+  it('continues old-source work when Settings removes a source during its active download', async () => {
+    install()
+    writeCapture('decision.png', decisionImage)
+    latest(source).emitChange('rename', 'decision.png')
+    await vi.advanceTimersByTimeAsync(1500)
+    await finishScan(1)
+    const [{ hash }] = await triageItems()
+    expect(await handlers.get('triage:decide')!(event, hash, 'exclude')).toMatchObject({ state: 'excluded' })
+    const well = join(scratch, 'well')
+    const decision = await getTriageDecision(well, hash)
+
+    // Equal fixture mtimes make the scanner process these four files in filename order.
+    writeCapture('1-committed.png')
+    const held = writePlaceholder('2-held.png')
+    writeCapture('3-local.png')
+    const later = writePlaceholder('4-offline.png')
+    const opened = vi.spyOn(fs, 'open')
+    const started = Promise.withResolvers<string>()
+    const release = Promise.withResolvers<void>()
+    download.mockImplementationOnce(async (path: string) => {
+      started.resolve(path)
+      await release.promise
+      writeFileSync(path, image)
+    })
+    latest(source).emitChange('rename', '2-held.png')
+    await vi.advanceTimersByTimeAsync(1500)
+    const active = finishScan(2)
+    try {
+      expect(await Promise.race([started.promise, active.then(() => null)])).toBe(held)
+      expect(await rows()).toEqual([[source, '1-committed.png'], [source, 'decision.png']])
+      expect(await handlers.get('settings:remove-capture-source')!(event, source)).toBe(true)
+      expect(folderStatus()).toBeUndefined()
+      opened.mockClear()
+    } finally {
+      release.resolve()
+      await active
+    }
+
+    expect(download.mock.calls.map(([path]) => path)).toEqual([held, later])
+    expect(opened.mock.calls.map(([path]) => path)).toEqual([held, join(source, '3-local.png')])
+    expect(await rows()).toEqual([
+      [source, '1-committed.png'], [source, '2-held.png'], [source, '3-local.png'],
+      [source, '4-offline.png'], [source, 'decision.png']
+    ])
+    expect(await getTriageDecision(well, hash)).toEqual(decision)
   })
 
   it('skips a queued watcher scan before reading or downloading from a replacement at the same path', async () => {
