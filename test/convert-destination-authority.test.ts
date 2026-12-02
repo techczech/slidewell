@@ -1,4 +1,4 @@
-import { mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import type { IpcMainInvokeEvent } from 'electron'
@@ -51,8 +51,8 @@ function fixture(replaceDuringExtraction = false) {
     readConfig: () => ({}), writeConfig: vi.fn(), cacheDir: () => root, python: () => 'unused',
     pictureSearch: null, sendLine: vi.fn(), sendConvertLine: vi.fn()
   })
-  const run = () => handlers.get('convert:run')!({} as IpcMainInvokeEvent, { outDir: out, pptxPath: join(root, 'generated.pptx'), ocr: false })
-  return { out, old, marker, replace, run }
+  const run = (outDir = out) => handlers.get('convert:run')!({} as IpcMainInvokeEvent, { outDir, pptxPath: join(root, 'generated.pptx'), ocr: false })
+  return { root, out, old, marker, replace, run }
 }
 
 it('preserves both folders when Convert confirmation is for a different directory', async () => {
@@ -88,4 +88,27 @@ it('writes the Outline to the same confirmed destination in the ordinary case', 
   expect(readFileSync(join(out, marker), 'utf8')).toContain('Generated slides')
   expect(readFileSync(join(out, 'deck-abstract.md'), 'utf8')).toContain('origin: external')
   expect(showItemInFolder).toHaveBeenCalledExactlyOnceWith(join(out, marker))
+})
+
+it('refuses to create a new output under a parent replaced during extraction', async () => {
+  const { root, run } = fixture()
+  const parent = join(root, 'chosen-parent')
+  const saved = join(root, 'saved-parent')
+  const target = join(parent, 'new-deck')
+  mkdirSync(parent)
+  writeFileSync(join(parent, 'marker.txt'), 'original parent')
+  const generate = extract.getMockImplementation()!
+  extract.mockImplementationOnce(async (...args: unknown[]) => {
+    renameSync(parent, saved)
+    mkdirSync(parent)
+    writeFileSync(join(parent, 'marker.txt'), 'different parent')
+    return generate(...args)
+  })
+
+  await expect(run(target)).resolves.toMatchObject({ ok: false })
+  expect(existsSync(target)).toBe(false)
+  expect(readFileSync(join(saved, 'marker.txt'), 'utf8')).toBe('original parent')
+  expect(readFileSync(join(parent, 'marker.txt'), 'utf8')).toBe('different parent')
+  expect(showMessageBox).not.toHaveBeenCalled()
+  expect(showItemInFolder).not.toHaveBeenCalled()
 })
