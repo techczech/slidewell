@@ -1,4 +1,4 @@
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { afterEach, expect, it } from 'vitest'
@@ -11,7 +11,7 @@ afterEach(() => {
 })
 
 async function fixture() {
-  const root = mkdtempSync(join(tmpdir(), 'slidewell-index-'))
+  const root = realpathSync(mkdtempSync(join(tmpdir(), 'slidewell-index-')))
   fixtures.push(root)
   const archive = join(root, 'archive')
   const well = join(root, 'well')
@@ -75,4 +75,15 @@ it('keeps one searchable FTS row through concurrent reimports of an existing cop
   ])
   expect(await searchWell(well, 'second')).toEqual([])
   expect(readFileSync(join(well, rows[0].rel_path))).toEqual(bytes)
+})
+
+it('can publish an ordinary search row through a selected directory alias', async () => {
+  const { archive, well, first } = await fixture()
+  const alias = join(dirname(well), 'selected-alias')
+  symlinkSync(well, alias, 'dir')
+
+  await expect(ingestScreenshot(archive, alias, first)).resolves.toMatchObject({ created: true })
+  expect(await searchWell(well, '')).toEqual([
+    expect.objectContaining({ notes: 'Captured file: first.mp4' })
+  ])
 })
