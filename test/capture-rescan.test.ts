@@ -398,3 +398,21 @@ it('stages two pasted captures from the same clock tick separately and keeps no 
   ])
   expect(paths.every((path) => !existsSync(path))).toBe(true)
 })
+
+it('removes its clipboard stage after an import error and keeps unrelated scratch bytes', async () => {
+  vi.stubEnv('TMPDIR', scratch)
+  install({ captureSources: [] })
+  const unrelated = join(scratch, 'previous-paste.png')
+  writeFileSync(unrelated, 'invented unrelated file')
+  readImage.mockReturnValue({ isEmpty: () => false, toPNG: () => Buffer.from('invented new image') })
+  let staged = ''
+  ingest.mockImplementation(async (_archive, _well, path: string) => {
+    staged = path
+    expect(readFileSync(path, 'utf8')).toBe('invented new image')
+    throw new Error('test refuses the well write')
+  })
+  expect(await handlers.get('well:add-from-clipboard')!(event)).toBeNull()
+  expect(staged).not.toBe('')
+  expect(existsSync(staged)).toBe(false)
+  expect(readFileSync(unrelated, 'utf8')).toBe('invented unrelated file')
+})
