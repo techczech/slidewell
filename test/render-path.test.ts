@@ -1,5 +1,5 @@
 import { describe, it, expect, beforeAll, afterAll } from 'vitest'
-import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from 'node:fs'
+import { mkdtempSync, mkdirSync, renameSync, utimesSync, writeFileSync, rmSync } from 'node:fs'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { deckDetail, renderPath, slideImages, slideStructure } from '../src/main/archive'
@@ -44,6 +44,26 @@ describe('renderPath', () => {
     expect(renderPath(root, 'zero-based', 0)).toBe(join(renders('zero-based'), 'slide_0001.webp'))
     expect(renderPath(root, 'zero-based', 2)).toBe(join(renders('zero-based'), 'slide_0003.webp'))
   })
+  it('reads a replaced render manifest even when it retains the earlier modification time', () => {
+    const id = 'render-rebuild'
+    deck(id, [0, 1], true)
+    const file = join(root, 'extracted', id, 'renders.json')
+    const time = new Date('2026-10-08T12:00:00Z')
+    utimesSync(file, time, time)
+    expect(renderPath(root, id, 0)).toBe(join(renders(id), 'slide_0001.webp'))
+
+    const stage = join(root, 'extracted', id, 'renders-staged.json')
+    writeFileSync(stage, JSON.stringify({ renders: [
+      null,
+      { slide_order: 0, render: 'renders/slide_0002.webp' },
+      { slide_order: 1, render: null },
+    ] }))
+    utimesSync(stage, time, time)
+    renameSync(stage, file)
+    expect(renderPath(root, id, 0)).toBe(join(renders(id), 'slide_0002.webp'))
+    expect(renderPath(root, id, 1)).toBeNull()
+  })
+
   it('null order / unknown deck → null', () => {
     expect(renderPath(root, 'one-based', null)).toBeNull()
     expect(renderPath(root, 'missing', 1)).toBeNull()
