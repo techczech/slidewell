@@ -85,6 +85,35 @@ describe('archive switch while enumerating and indexing', () => {
     }
   })
 
+  it('retries a refused switch and clears only rows from the previous slide archive', () => {
+    const [indexed, failed] = slides(A, 'previous-talk', 2)
+    const [relocated] = slides(B, 'next-talk', 1)
+    const well = { id: 'well:example', kind: 'well-image' as const, path: join(dir, 'well.webp'), size: 12, mtimeMs: 2 }
+    const refused = join(dir, 'refused')
+    mkdirSync(refused)
+    store.useArchiveRoot(A)
+    store.put(indexed, Float32Array.from([1, 0]))
+    store.putFailure(failed, 'generated unreadable image')
+    store.put(well, Float32Array.from([0, 1]))
+
+    const db = new DatabaseSync(join(dir, 'picture-search.db'))
+    try {
+      db.exec(`CREATE TRIGGER refuse_nested_body BEFORE UPDATE ON meta
+        WHEN NEW.key = 'slide_archive_root' AND NEW.value LIKE '%/refused'
+        BEGIN SELECT RAISE(ABORT, 'test refuses archive root'); END`)
+      expect(() => store.useArchiveRoot(canonicalRoot(refused)!)).toThrow('test refuses archive root')
+      expect(store.useArchiveRoot(A)).toEqual([])
+      expect(store.useArchiveRoot(B)).toEqual([indexed.id])
+      expect(store.meta().slide_archive_root).toBe(B)
+      expect(store.fingerprints()).toEqual(new Map([[well.id, { path: well.path, size: well.size, mtimeMs: well.mtimeMs }]]))
+      expect(store.get(well.id)?.vector).toEqual(Float32Array.from([0, 1]))
+      expect(store.put(indexed, Float32Array.from([1, 0]))).toBe(false)
+      expect(store.put(relocated, Float32Array.from([1, 0]))).toBe(true)
+    } finally {
+      db.close()
+    }
+  })
+
   it("reviewer's sequence: A's slow estimate finishing during B's pass leaves B indexed and no A rows", async () => {
     const configured = { root: A }
     const scanA = deferred<IndexItem[]>()
