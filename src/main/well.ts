@@ -11,7 +11,7 @@ import { execFile } from 'node:child_process'
 import { createHash, randomUUID } from 'node:crypto'
 import {
   closeSync, constants, copyFileSync, createReadStream, existsSync, fsyncSync, lstatSync, mkdirSync, openSync,
-  readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync, type BigIntStats
+  readFileSync, readdirSync, realpathSync, renameSync, rmSync, statSync, writeFileSync, type BigIntStats
 } from 'node:fs'
 import { join, dirname, extname, basename } from 'node:path'
 import sharp from 'sharp'
@@ -146,7 +146,8 @@ async function upsert(
 ): Promise<void> {
   const values = [rec.id, rec.slug, rec.ext, rec.relPath, rec.storeRoot,
     rec.source, rec.tags, rec.notes, rec.ocr, nowIso()].map(sqlString)
-  await runScript(wellDb(root), `
+  const db = wellDb(realpathSync.native(root))
+  await runScript(db, `
     BEGIN IMMEDIATE;
     DELETE FROM well_fts WHERE id = ${sqlString(rec.id)};
     INSERT INTO well_fts (id, slug, ext, rel_path, root, source, tags, notes, ocr_text, added_at)
