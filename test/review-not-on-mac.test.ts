@@ -244,6 +244,26 @@ describe('Not on this Mac: Download them', () => {
     }
   })
 
+  it('keeps the offline flag for a newer scan of the same capture path', async () => {
+    const { w, cloud } = well()
+    const { svc } = service(w, cloud, {
+      download: async (abs) => {
+        if (abs.endsWith('/d2flag.png')) {
+          const scan = new DatabaseSync(join(w, 'triage.db'))
+          try {
+            scan.exec("UPDATE triage_fts SET hash = 'newcapture' WHERE hash = 'd2flag'")
+          } finally {
+            scan.close()
+          }
+        }
+        cloud.delete(abs)
+      }
+    })
+    expect(await svc.downloadNotOnMac()).toMatchObject({ ok: true, done: AWAY.length })
+    expect(flagOf(w, 'newcapture')).toBe('1')
+    expect(flagOf(w, 't1flag')).toBe('0')
+  })
+
   it('says so in plain words when there is nothing to download', () => {
     expect(downloadWords({ total: 0, done: 0, failed: 0, cancelled: false })).toBe('Nothing to download: every screenshot here is on this Mac.')
     expect(downloadWords({ total: 140, done: 12, failed: 0, cancelled: true })).toBe('Stopped. Downloaded 12 of 140.')
