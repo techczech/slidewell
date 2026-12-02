@@ -105,7 +105,7 @@ export function createCaptureSources({ readConfig, screenshotRootResolved }: Sou
   }
 
   // Every available folder the capture inbox reads, primary first.
-  const triageSources = (): CaptureSource[] => captureSources().filter((s) => captureFolderReadable(s.path))
+  const triageSources = (): ConfiguredSource[] => captureSources().filter((s) => captureFolderReadable(s.path))
 
   // Capture-watcher downloads are owned here: quitting SlideWell or pressing Stop on the backlog import
   // aborts them (the active download child is killed) and they stay off until the next explicit user
@@ -117,8 +117,7 @@ export function createCaptureSources({ readConfig, screenshotRootResolved }: Sou
   // source that IS the Desktop (scanned screenshot names only) or CleanShot's export folder may download
   // online-only files; the primary Triage folder never does, under any alias (it can hold thousands).
   // Every other source skips the primary folder's subtree (walk and download) when it is nested inside.
-  async function scanOptionsFor(s: CaptureSource, o: { downloads?: boolean } = {}): Promise<ScanOptions> {
-    const primary = screenshotRootResolved()
+  async function scanOptionsFor(s: CaptureSource, primary: string | null, o: { downloads?: boolean }): Promise<ScanOptions> {
     const [nameTemplate, src, primaryReal] = await Promise.all([
       cleanShotNameTemplate(),
       realpath(s.path).catch(() => null),
@@ -311,14 +310,24 @@ export function createCaptureSources({ readConfig, screenshotRootResolved }: Sou
     let folderStatus: CaptureFolderStatus[] | undefined
     let configuredOrder: string[] = []
 
-    async function scanSource(s: CaptureSource, o: { downloads?: boolean; fallback?: () => boolean } = {}) {
+    async function scanSource(s: ConfiguredSource, o: { downloads?: boolean; fallback?: () => boolean; identity?: string } = {}) {
       pending.set(s.path, (pending.get(s.path) ?? 0) + 1)
       const entry = scheduled.get(s.path)
+      const identity = o.identity ?? captureFolderIdentity(s.path)
       const startedAt = Date.now()
       const fallback = o.fallback
       let isCurrent: (() => boolean) | undefined
       try {
-        const opts = await scanOptionsFor(s, o)
+        const primary = screenshotRootResolved()
+        const opts = await scanOptionsFor(s, primary, o)
+        // Watcher options describe the directory that emitted the event. Other scans
+        // capture the directory present when requested. Both can wait behind another scan.
+        const canStart = () =>
+          entry !== undefined && scheduled.get(s.path) === entry &&
+          identity !== null && captureFolderIdentity(s.path) === identity &&
+          // Exclusion and download options also depend on the configured primary source.
+          screenshotRootResolved() === primary &&
+          captureSources().some((source) => source.path === s.path && source.namedOnly === s.namedOnly && source.primary === s.primary)
         const previous = readConfig().captureSourceHistory?.[s.path]
         const configured = previous?.length ? new Set(captureSources().map((source) => source.path)) : null
         const previousSources = previous?.filter((path) => !configured?.has(path))
@@ -330,9 +339,10 @@ export function createCaptureSources({ readConfig, screenshotRootResolved }: Sou
           listing: entry?.listing,
           previousSources,
           onlyChanged: Boolean(fallback),
+          canStart,
           isCurrent
         })
-        if (entry && scheduled.get(s.path) === entry && (!res.skipped || isCurrent?.() !== false)) {
+        if (entry && scheduled.get(s.path) === entry && (!res.skipped || (canStart() && isCurrent?.() !== false))) {
           entry.lastScanAt = Date.now()
           entry.failedAt = undefined
         }
@@ -386,9 +396,12 @@ export function createCaptureSources({ readConfig, screenshotRootResolved }: Sou
     }
     // Capture inbox: the watcher retains its debounce and download policy.
     const watcher = createSourceWatcher((path) => {
-      const s = triageSources().find((x) => x.path === path)
-      if (!s || restartWork.locked()) return
-      void restartWork.run(() => scanSource(s)).then(notifyTriage).catch(() => undefined)
+      const entry = scheduled.get(path)
+      if (!entry || entry.identity === null || restartWork.locked()) return
+      const { source, identity } = entry
+      void restartWork.run(() => scanSource(source, { identity }))
+        .then((res) => { if (!res.skipped) notifyTriage() })
+        .catch(() => undefined)
     })
     function mainWindowVisible(): boolean {
       const window = getMainWindow()
