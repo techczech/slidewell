@@ -89,10 +89,12 @@ async function ensureWellSources(root: string): Promise<void> {
   if (after !== undefined && (before === undefined || before === after)) sourcesReady.set(root, after)
 }
 
+const INSERT_WELL_SOURCE = 'INSERT OR IGNORE INTO well_sources (well_id, source_hash)'
+
 /** Link a well id to a source content hash (ingest; and Triage promote, with its decision key). */
 export async function recordWellSource(root: string, wellId: string, sourceHash: string): Promise<void> {
   await ensureWellSources(root)
-  await run(wellDb(root), 'INSERT OR IGNORE INTO well_sources (well_id, source_hash) VALUES (?, ?)', [wellId, sourceHash])
+  await run(wellDb(root), `${INSERT_WELL_SOURCE} VALUES (?, ?)`, [wellId, sourceHash])
 }
 const recordSource = recordWellSource
 
@@ -142,16 +144,19 @@ async function alreadyIndexed(root: string, id: string): Promise<boolean> {
 
 async function upsert(
   root: string,
-  rec: { id: string; slug: string; ext: string; relPath: string; storeRoot: string; source: string; tags: string; notes: string; ocr: string }
+  rec: { id: string; slug: string; ext: string; relPath: string; storeRoot: string; source: string; tags: string; notes: string; ocr: string; sourceHash?: string }
 ): Promise<void> {
   const values = [rec.id, rec.slug, rec.ext, rec.relPath, rec.storeRoot,
     rec.source, rec.tags, rec.notes, rec.ocr, nowIso()].map(sqlString)
   const db = wellDb(realpathSync.native(root))
+  const sourceLink = rec.sourceHash === undefined ? '' :
+    `${INSERT_WELL_SOURCE} VALUES (${sqlString(rec.id)}, ${sqlString(rec.sourceHash)});`
   await runScript(db, `
     BEGIN IMMEDIATE;
     DELETE FROM well_fts WHERE id = ${sqlString(rec.id)};
     INSERT INTO well_fts (id, slug, ext, rel_path, root, source, tags, notes, ocr_text, added_at)
       VALUES (${values.join(', ')});
+    ${sourceLink}
     COMMIT;
   `)
 }
@@ -344,8 +349,7 @@ export async function ingestScreenshot(
     const yaml = [`id: ${id}`, `created: ${nowIso().slice(0, 10)}`, 'provenance: added', `source: ${source}`, 'alt: ""', 'caption: ""', 'tags: []', `notes: ${JSON.stringify(notes)}`].join('\n') + '\n'
     await publishWellFile(sidecar, (tmp) => writeFileSync(tmp, yaml, { flag: 'wx' }))
   }
-  await upsert(root, { id, slug, ext, relPath, storeRoot: 'well', source, tags: '', notes, ocr: text })
-  await recordSource(root, id, sourceHash)
+  await upsert(root, { id, slug, ext, relPath, storeRoot: 'well', source, tags: '', notes, ocr: text, sourceHash })
   return { id, relPath, created, sourceHash, stored }
 }
 
