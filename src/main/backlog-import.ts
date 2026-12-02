@@ -276,9 +276,20 @@ async function copyState(path: string, hash: string, env: BacklogEnv, ops: FsOps
   return h === hash ? 'ok' : 'missing-or-changed'
 }
 
+const reviewedWatchedFolders = new WeakMap<BacklogPlan, string>()
+const watchedChanged = 'the watched folder changed since the plan was shown; review again'
+
+async function watchedIdentity(folder: string | null): Promise<string | null> {
+  if (!folder) return null
+  const stat = await fsp.lstat(folder, { bigint: true }).catch(() => null)
+  return stat?.isDirectory() ? `${stat.dev}:${stat.ino}` : null
+}
+
 export async function listBacklog(env: BacklogEnv): Promise<{ desktop: ListedFile[]; cleanshot: ListedFile[]; watchedNames: string[]; stagingNames: string[] }> {
-  const ops = { ...defaultOps, ...env.ops }
-  const dirs = await resolveFolders(env)
+  return readBacklog(await resolveFolders(env), { ...defaultOps, ...env.ops })
+}
+
+async function readBacklog(dirs: Awaited<ReturnType<typeof resolveFolders>>, ops: FsOps) {
   const desktop = dirs.desktop ? await listFiles(dirs.desktop, 1, ops) : []
   const cleanshot = dirs.cleanshot ? await listFiles(dirs.cleanshot, 2, ops) : []
   const watchedNames = dirs.watched ? await fsp.readdir(dirs.watched).catch(() => []) : []
@@ -299,7 +310,8 @@ export async function listBacklog(env: BacklogEnv): Promise<{ desktop: ListedFil
 export async function dryRun(env: BacklogEnv): Promise<BacklogPlan> {
   const ops = { ...defaultOps, ...env.ops }
   const dirs = await resolveFolders(env)
-  const l = await listBacklog(env)
+  const identity = await watchedIdentity(dirs.watched)
+  const l = await readBacklog(dirs, ops)
   const ledger = (await readLedger(env.stateDir)).filter((e) => e.watched === dirs.watched)
   const copyStates: Record<string, CopyState> = {}
   for (const e of ledger) {
@@ -307,7 +319,7 @@ export async function dryRun(env: BacklogEnv): Promise<BacklogPlan> {
     if (k in copyStates) continue
     copyStates[k] = await copyState(e.dest, e.hash, env, ops).catch(() => 'missing-or-changed' as const) // the run re-checks and fails that item if the read fails again
   }
-  return planBacklogImport({
+  const plan = planBacklogImport({
     watchedFolder: dirs.watched,
     desktopDir: dirs.desktop ?? env.desktopDir,
     cleanshotDir: dirs.cleanshot,
@@ -320,6 +332,10 @@ export async function dryRun(env: BacklogEnv): Promise<BacklogPlan> {
     nameTemplate: env.nameTemplate,
     date: localDate((env.now ?? (() => new Date()))())
   })
+  if (plan.ok && identity && await watchedIdentity(dirs.watched) === identity) {
+    reviewedWatchedFolders.set(plan, identity)
+  }
+  return plan
 }
 
 // ---------- writing ----------
@@ -386,13 +402,19 @@ export async function runImport(
     await log('refused', { reason: why })
     return res
   }
-  if (!dirs.watched || dirs.watched !== plan.watchedFolder) return refuse('the watched folder changed since the plan was shown; review again')
+  const reviewedIdentity = reviewedWatchedFolders.get(plan)
+  if (!dirs.watched || dirs.watched !== plan.watchedFolder || !reviewedIdentity ||
+      await watchedIdentity(dirs.watched) !== reviewedIdentity) return refuse(watchedChanged)
   for (const other of [dirs.desktop, dirs.cleanshot]) if (other && foldersOverlap(dirs.watched, other)) return refuse('the watched folder overlaps the Desktop or CleanShot history')
   const watched = dirs.watched
   const ledgerFile = ledgerPath(env.stateDir)
+  const requireWatched = async (): Promise<void> => {
+    if (await watchedIdentity(watched) !== reviewedIdentity) throw new Error(watchedChanged)
+  }
 
   /** The private staging folder, checked on every use: a real directory directly inside `watched`. */
   const stagingDir = async (): Promise<string> => {
+    await requireWatched()
     const s = join(watched, STAGING_DIR)
     if (!(await fsp.lstat(s).catch(() => null))) await withRetry(() => fsp.mkdir(s), env).catch((e) => (errCode(e) === 'EEXIST' ? undefined : Promise.reject(e)))
     const st = await fsp.lstat(s)
@@ -446,6 +468,7 @@ export async function runImport(
       } finally {
         await fh.close()
       }
+      await requireWatched()
       if (read !== hash) throw Object.assign(new Error('the original changed while copying'), { code: 'ECHANGED', staged })
       if ((await hashOf(path)) !== hash) throw Object.assign(new Error('the staged copy did not verify'), { code: 'ESTAGED', staged })
       return staged
@@ -461,6 +484,7 @@ export async function runImport(
   const placeCopy = async (item: PlanItem, hash: string, size: number, mtimeMs: number, unresolved: Set<string>): Promise<{ dest: string; reused: boolean }> => {
     let staged: Staged | null = null
     for (let n = 1; n < 1000; n++) {
+      await requireWatched()
       const target = join(watched, n === 1 ? item.name : alternativeName(item.name, n))
       const existing = await fsp.lstat(target).catch(() => null)
       if (existing) {
@@ -479,18 +503,25 @@ export async function runImport(
       // intent first (fsynced): if we die after the link, a resume finds this content at `target`
       await appendLine(ledgerFile, { step: 'placing', hash, watched, source: item.source, from: item.from, size, mtimeMs, dest: target, at: now().toISOString() } satisfies LedgerEntry, env)
       try {
-        await withRetry(() => ops.link(staged!.path, target), env)
+        await withRetry(async () => {
+          await requireWatched()
+          await ops.link(staged!.path, target)
+        }, env)
       } catch (e) {
         const code = errCode(e)
         if (code === 'EEXIST') continue
         if (!LINK_UNAVAILABLE.has(code ?? '')) throw e
         try {
-          await withRetry(() => ops.copyFileExcl(staged!.path, target), env)
+          await withRetry(async () => {
+            await requireWatched()
+            await ops.copyFileExcl(staged!.path, target)
+          }, env)
         } catch (e2) {
           if (errCode(e2) === 'EEXIST') continue
           throw e2
         }
       }
+      await requireWatched()
       const fin = await fsp.lstat(target)
       if (!fin.isFile() || (await hashOf(target)) !== hash) throw new Error(`copy did not verify (${basename(target)}); staged file kept`)
       await dropStaged(staged)
@@ -534,6 +565,7 @@ export async function runImport(
   return res
 
   async function importOne(item: PlanItem): Promise<void> {
+    await requireWatched()
     let st = await withRetry(() => fsp.lstat(item.from), env).catch(() => null)
     if (!st) {
       res.gone++
