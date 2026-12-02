@@ -13,7 +13,7 @@
 //   value is kept. A preference whose write did not land (the file locked or unwritable) is not stamped, so
 //   the next launch tries it again; one the store refuses as invalid is stamped and stays as it is.
 // No Electron here: `dir` is the user-data folder, so tests and the CLI run it on any folder.
-import { existsSync, linkSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs'
+import { existsSync, linkSync, readFileSync, renameSync } from 'node:fs'
 import { join } from 'node:path'
 import { commandsAdapter, type ChangeEntry } from '@app-patterns/settings'
 import { SettingsStore, type LockOptions } from '@app-patterns/settings/node'
@@ -21,7 +21,7 @@ import { registry } from '../shared/commands'
 import { APP_ID, LEGACY_MARK, migrateLegacy, prefsFromLegacy, schema } from '../shared/settings-schema'
 import { foldersOverlap, libraryFolderRule, libraryRoots, OTHERS_DEFAULT, OVERLAP_REASON } from './settings-rules'
 
-import { cleanConfigTemps, CONFIG_UNREADABLE, ConfigReadError, readConfigFile } from './config-file'
+import { cleanConfigTemps, CONFIG_UNREADABLE, ConfigReadError, readConfigFile, withStagedFile } from './config-file'
 export const SETTINGS_FILE = 'settings.json'
 export const STAMP_FILE = 'settings-migration.json'
 /** Who a re-migration is logged as: the store's actors are only you or an agent (package follow-up). */
@@ -72,14 +72,10 @@ function readStamp(dir: string): Stamp | null {
 
 /** Writes through a temporary file in the same folder; `exclusive` never replaces an existing file. */
 function writeVia(path: string, text: string, exclusive: boolean): void {
-  const tmp = `${path}.${process.pid}.${Date.now()}.migrate.tmp`
-  writeFileSync(tmp, text, { mode: 0o600, flag: 'wx' })
-  try {
+  withStagedFile(path, Buffer.from(text), (tmp) => {
     if (exclusive) linkSync(tmp, path)
     else renameSync(tmp, path)
-  } finally {
-    if (existsSync(tmp)) unlinkSync(tmp)
-  }
+  })
 }
 
 /** Keys whose value in config.json now differs from the stamp. */
