@@ -1,6 +1,6 @@
 import type { Dialog } from 'electron'
 import { lstatSync, readdirSync, realpathSync, rmSync } from 'fs'
-import { join } from 'path'
+import { basename, join } from 'path'
 import { archiveResults, listDecks, searchImages, type SearchFilters } from './archive'
 import { invalidateDeckMeta } from './deckmeta'
 import { runIngest } from './ingest'
@@ -19,6 +19,18 @@ interface Dependencies {
   cacheDir: () => string
   python: () => string
   sendConvertLine: (line: string) => void
+}
+
+function deckDirectoryIdentities(paths: string[]): (string | null)[] | undefined {
+  try {
+    return paths.map((path) => {
+      const stat = lstatSync(path, { bigint: true, throwIfNoEntry: false })
+      if (stat && !stat.isDirectory()) throw new Error('A deck path is not a directory.')
+      return stat ? `${stat.dev}:${stat.ino}` : null
+    })
+  } catch {
+    return undefined
+  }
 }
 
 export function install(deps: Dependencies): void {
@@ -108,7 +120,14 @@ export function install(deps: Dependencies): void {
       for (const id of [...ids]) if (!hit.has(id)) ids.delete(id)
     }
     const idList = [...ids].filter(Boolean)
-    if (idList.length === 0) return { ok: false, deleted: 0 }
+    if (idList.length === 0 || idList.some((id) => id === '.' || id === '..' || basename(id) !== id)) {
+      return { ok: false, deleted: 0 }
+    }
+    const extracted = join(approved.path, 'extracted')
+    const decks = idList.map((id) => join(extracted, id))
+    const paths = [extracted, ...decks]
+    const before = deckDirectoryIdentities(paths)
+    if (!before) return { ok: false, deleted: 0 }
     const res = await dialog.showMessageBox({
       type: 'warning',
       buttons: ['Cancel', `Delete ${idList.length}`],
@@ -119,9 +138,11 @@ export function install(deps: Dependencies): void {
     })
     if (res.response !== 1) return { ok: false, cancelled: true }
     if (!deletionStillApproved(approved)) return { ok: false, deleted: 0 }
-    for (const id of idList) {
+    const after = deckDirectoryIdentities(paths)
+    if (!after || before.some((identity, index) => identity !== after[index])) return { ok: false, deleted: 0 }
+    for (const deck of decks) {
       try {
-        rmSync(join(approved.path, 'extracted', id), { recursive: true, force: true })
+        rmSync(deck, { recursive: true, force: true })
       } catch {
         /* best-effort */
       }
