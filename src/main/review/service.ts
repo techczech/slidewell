@@ -374,8 +374,10 @@ export class ReviewService {
     const fetching = { ctl, progress: { running: true, total: 0, current: 0, done: 0, failed: 0 } as ReviewDownloadProgress }
     this.fetching = fetching
     try {
-      const targets = await this.serial(() => this.downloadList(this.sureOf(sure)))
-      const wellRoot = this.deps.wellRoot()
+      const { targets, well } = await this.serial(() => ({
+        well: checkedReviewWell(this.deps.wellRoot()),
+        targets: this.downloadList(this.sureOf(sure))
+      }))
       const setOffline = this.deps.setOffline ?? setTriageOffline
       const r = await downloadTargets(
         targets,
@@ -384,7 +386,11 @@ export class ReviewService {
           download: this.deps.download,
           dataless: this.deps.dataless,
           timeoutMs: this.deps.downloadTimeoutMs,
-          setOffline: (t, offline) => setOffline(wellRoot, t.rowSource, t.relPath, offline)
+          setOffline: (t, offline) => {
+            if (well && sameReviewWell(well, checkedReviewWell(well.path))) {
+              setOffline(well.path, t.rowSource, t.relPath, offline)
+            }
+          }
         },
         {
           signal: ctl.signal,
