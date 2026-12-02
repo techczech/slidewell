@@ -9,7 +9,7 @@
  */
 import { join, relative, dirname, resolve, sep } from 'node:path'
 import { randomBytes } from 'node:crypto'
-import { closeSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, renameSync, rmSync, writeSync } from 'node:fs'
+import { closeSync, existsSync, linkSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, rmSync, writeSync } from 'node:fs'
 import { makeR2, r2KeyFor, type R2Settings, type R2Creds } from './r2'
 import { folderUnderRoots, makeableUnderRoots, plainWritePath } from './swarchive-guard'
 
@@ -64,9 +64,8 @@ function removeQuietly(path: string): void {
  * The folder is checked before any folder is made (its nearest existing ancestor under `roots`), then again once
  * made. The bytes go to a new temporary file in that folder (exclusive create, a short random name independent of
  * destAbs, so a long file name stays within the name limit), every byte written, the folder re-checked (anything
- * may have changed during the download), and the file renamed into place: a rename replaces a link planted at
- * destAbs instead of writing through it. On any failure the temporary file is removed and nothing is written at
- * destAbs.
+ * may have changed during the download), and the file published by exclusive link. If a regular
+ * file arrived while fetching, that local file stands. The stage is removed in either case.
  */
 export async function fetchFromR2(cfg: R2Settings, creds: R2Creds, key: string, destAbs: string, roots: string[]): Promise<boolean> {
   const dest = plainWritePath(destAbs)
@@ -90,9 +89,13 @@ export async function fetchFromR2(cfg: R2Settings, creds: R2Creds, key: string, 
       closeSync(fd)
     }
     if (!folderUnderRoots(dir, roots)) return false
-    renameSync(tmp, dest)
-    tmp = null
-    return true
+    try {
+      linkSync(tmp, dest)
+      return true
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error
+      return lstatSync(dest, { throwIfNoEntry: false })?.isFile() === true && folderUnderRoots(dir, roots)
+    }
   } catch {
     return false
   } finally {
