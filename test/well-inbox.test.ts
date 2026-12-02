@@ -286,3 +286,41 @@ it('keeps the previous well path available if publication of a verified replacem
   expect(readFileSync(original)).toEqual(source)
   expect(readdirSync(store).filter((name) => name.endsWith('.tmp.png'))).toEqual([])
 })
+
+it('reuses one verified earlier copy across overlapping refusals and a successful retry', async () => {
+  const source = Buffer.from('generated complete capture')
+  const original = join(inbox, 'stage.png')
+  const store = join(well, 'images')
+  const dest = join(store, `screenshot--${digest(source).slice(0, 7)}.png`)
+  const previous = Buffer.from('generated earlier saved bytes')
+  mkdirSync(store)
+  writeFileSync(original, source)
+  ready(original)
+  writeFileSync(dest, previous)
+  const fs = await vi.importActual<typeof import('node:fs')>('node:fs')
+  const recovery = () => readdirSync(store).filter((name) => name.includes('.recovered-'))
+  let refusals = 0
+  vi.mocked(renameSync).mockImplementation((from, to) => {
+    if (to === dest) {
+      refusals++
+      throw new Error('test refuses verified well media publication')
+    }
+    fs.renameSync(from, to)
+  })
+
+  expect(await Promise.all([drainInbox(archive, well), drainInbox(archive, well)])).toEqual([0, 0])
+  expect(refusals).toBe(2)
+  expect(readFileSync(original)).toEqual(source)
+  expect(readFileSync(dest)).toEqual(previous)
+  const backups = recovery()
+  expect(backups).toHaveLength(1)
+  expect(readFileSync(join(store, backups[0]))).toEqual(previous)
+
+  vi.mocked(renameSync).mockImplementation(fs.renameSync)
+  expect(await drainInbox(archive, well)).toBe(1)
+  expect(readFileSync(dest)).toEqual(source)
+  expect(existsSync(original)).toBe(false)
+  expect(recovery()).toEqual(backups)
+  expect(readFileSync(join(store, backups[0]))).toEqual(previous)
+  expect(await searchWell(well, '')).toHaveLength(1)
+})
