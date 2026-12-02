@@ -1,4 +1,4 @@
-import { existsSync, mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdtempSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import type { IpcMainInvokeEvent } from 'electron'
@@ -73,5 +73,26 @@ describe("Others' Library IPC", () => {
     expect(existsSync(matching)).toBe(true)
     expect(existsSync(kept)).toBe(true)
     expect(existsSync(marker)).toBe(true)
+  })
+})
+
+describe.each(['settings:clear-others-library', 'others:delete-matching'])('%s confirmation', (channel) => {
+  it('refuses a same-path replacement after the confirmation opens', async () => {
+    const { others, showMessageBox, invoke } = fixture()
+    vi.mocked(listDecks).mockResolvedValue([{ id: 'matching' }] as Awaited<ReturnType<typeof listDecks>>)
+    const prior = others + '-before-confirmation'
+    const relative = join('extracted', 'matching', 'only-copy.txt')
+    writeFileSync(join(others, relative), 'approved library')
+    showMessageBox.mockImplementationOnce(async () => {
+      renameSync(others, prior)
+      mkdirSync(join(others, 'extracted', 'matching'), { recursive: true })
+      writeFileSync(join(others, relative), 'replacement library')
+      return { response: 1, checkboxChecked: false }
+    })
+
+    await expect(invoke(channel, '', {})).resolves.toMatchObject({ ok: false })
+    expect(readFileSync(join(prior, relative), 'utf8')).toBe('approved library')
+    expect(readFileSync(join(others, relative), 'utf8')).toBe('replacement library')
+    expect(showMessageBox).toHaveBeenCalledTimes(1)
   })
 })
