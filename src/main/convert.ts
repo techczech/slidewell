@@ -20,7 +20,10 @@ export interface ConvertOpts {
   pptxPath: string
   outDir: string
   ocr: boolean
+  destinationCurrent: () => boolean
 }
+
+export const CONVERSION_DESTINATION_CHANGED = 'conversion destination changed'
 
 export interface ConvertResult {
   ok: boolean
@@ -133,6 +136,7 @@ export async function convertPptxToOutline(opts: ConvertOpts, onLine: (s: string
     // 4. Emit the Outline + abstract + assets into the user-chosen folder.
     const { markdown, assets } = presentationJsonToOutline(doc, { ocrBySrc })
     const slug = slugify(basename(opts.outDir)) || 'converted'
+    if (!opts.destinationCurrent()) return { ok: false, error: CONVERSION_DESTINATION_CHANGED }
     mkdirSync(join(opts.outDir, 'assets'), { recursive: true })
     const titleMatch = /\ntitle: "(.*)"/.exec(markdown)
     const title = titleMatch ? titleMatch[1] : slug

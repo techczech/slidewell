@@ -1,14 +1,14 @@
 import { dialog, shell } from 'electron'
-import { existsSync, readdirSync } from 'fs'
+import { existsSync, lstatSync, readdirSync } from 'fs'
 import { homedir } from 'os'
-import { basename, join } from 'path'
-import { convertPptxToOutline } from './convert'
+import { basename, isAbsolute, join } from 'path'
+import { CONVERSION_DESTINATION_CHANGED, convertPptxToOutline } from './convert'
 import { invalidateDeckMeta, setOwnerNames } from './deckmeta'
 import { cancelIngest, runIngest } from './ingest'
 import { slugify } from './outline'
 import { cleanOwnerNames, resolveOwnerNames } from './owners'
 import type { PictureSearchService } from './picture-search/service'
-import { foldersOverlap, OVERLAP_REASON } from './settings-rules'
+import { foldersOverlap, OVERLAP_REASON, realFolder } from './settings-rules'
 import type { AppHandle } from './app-handle'
 
 interface ConfigPatch {
@@ -30,6 +30,14 @@ interface Dependencies {
   pictureSearch: PictureSearchService | null
   sendLine: (line: string) => void
   sendConvertLine: (line: string) => void
+}
+
+function conversionFolder(outDir: string): { path: string; identity: string | null } {
+  if (!isAbsolute(outDir)) throw new Error('conversion destination is not absolute')
+  const path = realFolder(outDir)
+  const entry = lstatSync(path, { bigint: true, throwIfNoEntry: false })
+  if (entry && !entry.isDirectory()) throw new Error('conversion destination is not a folder')
+  return { path, identity: entry ? `${entry.dev}:${entry.ino}` : null }
 }
 
 export function install(deps: Dependencies): void {
@@ -126,8 +134,10 @@ export function install(deps: Dependencies): void {
       return { ok: false, error: 'archive unavailable' }
     }
     if (!opts?.pptxPath || !opts?.outDir) return { ok: false, error: 'pick a PowerPoint and a destination first' }
+    let approved: ReturnType<typeof conversionFolder>
     try {
-      if (existsSync(opts.outDir) && readdirSync(opts.outDir).length > 0) {
+      approved = conversionFolder(opts.outDir)
+      if (approved.identity !== null && readdirSync(approved.path).length > 0) {
         const res = await dialog.showMessageBox({
           type: 'warning',
           buttons: ['Cancel', 'Write here anyway'],
@@ -138,9 +148,21 @@ export function install(deps: Dependencies): void {
         if (res.response !== 1) return { ok: false, cancelled: true }
       }
     } catch {
-      /* stat race → proceed */
+      return { ok: false, error: CONVERSION_DESTINATION_CHANGED }
     }
-    const r = await convertPptxToOutline({ archiveRoot: archiveRoot(), python: python(), pptxPath: opts.pptxPath, outDir: opts.outDir, ocr: Boolean(opts?.ocr) }, sendConvertLine)
+    const destinationCurrent = (): boolean => {
+      try {
+        const now = conversionFolder(opts.outDir)
+        return now.path === approved.path && now.identity === approved.identity
+      } catch {
+        return false
+      }
+    }
+    if (!destinationCurrent()) return { ok: false, error: CONVERSION_DESTINATION_CHANGED }
+    const r = await convertPptxToOutline({
+      archiveRoot: archiveRoot(), python: python(), pptxPath: opts.pptxPath, outDir: opts.outDir,
+      ocr: Boolean(opts.ocr), destinationCurrent
+    }, sendConvertLine)
     if (r.ok && r.outDir) {
       const outlineFile = join(r.outDir, `${slugify(basename(r.outDir)) || 'converted'}-outline.md`)
       shell.showItemInFolder(existsSync(outlineFile) ? outlineFile : r.outDir)
