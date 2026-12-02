@@ -5,13 +5,14 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { AppHandle } from '../src/main/app-handle'
-import { scanTriageSource } from '../src/main/triage'
+import { getTriageDecision, scanTriageSource } from '../src/main/triage'
 import type { CaptureFolderStatus, TriageItem } from '../src/preload'
 
-const { watch, ocrImage, download } = vi.hoisted(() => ({
+const { watch, ocrImage, download, chooseFolder } = vi.hoisted(() => ({
   watch: vi.fn(),
   ocrImage: vi.fn(async () => ''),
-  download: vi.fn(async () => { throw new Error('Invented capture download refused') })
+  download: vi.fn(async () => { throw new Error('Invented capture download refused') }),
+  chooseFolder: vi.fn()
 }))
 const app = new EventEmitter()
 const handlers = new Map<string, Parameters<AppHandle>[1]>()
@@ -19,7 +20,7 @@ vi.mock('electron', () => ({
   app,
   ipcMain: { handle: (channel: string, handler: Parameters<AppHandle>[1]) => handlers.set(channel, handler) },
   clipboard: {},
-  dialog: {}
+  dialog: { showOpenDialog: chooseFolder }
 }))
 vi.mock('node:fs', async (load) => ({ ...(await load<typeof import('node:fs')>()), watch }))
 vi.mock('../src/main/backlog-ipc', () => ({ registerBacklogIpc: () => undefined }))
@@ -49,6 +50,7 @@ const window = {
 } as unknown as NonNullable<ReturnType<InstallDeps['getMainWindow']>>
 const event = { sender: window.webContents } as Electron.IpcMainInvokeEvent
 const image = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==', 'base64')
+const decisionImage = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGNQcEgAAAFEAMELjZZCAAAAAElFTkSuQmCC', 'base64')
 const screenshot = 'CleanShot 2026-10-08 at 0801 from Google Chrome with Example.png'
 
 let scratch: string
@@ -91,8 +93,13 @@ function writeCapture(filename: string, bytes = image, folder = source) {
   utimesSync(path, now, now)
 }
 
-async function rows() {
+async function triageItems() {
   const { items }: { items: TriageItem[] } = await handlers.get('triage:list')!(event, '', 'all')
+  return items
+}
+
+async function rows() {
+  const items = await triageItems()
   return items.map(({ source, filename }) => [source, filename]).sort((a, b) => a[1].localeCompare(b[1]))
 }
 
@@ -145,6 +152,7 @@ describe('capture sources through the watcher, scanner and Triage IPC', () => {
     send.mockClear()
     ocrImage.mockClear()
     download.mockClear()
+    chooseFolder.mockReset()
     handles.clear()
     handlers.clear()
     vi.mocked(window.isVisible).mockReturnValue(true)
@@ -233,6 +241,49 @@ describe('capture sources through the watcher, scanner and Triage IPC', () => {
     expect(open.mock.calls.map(([path]) => path)).not.toContain(replacement)
     expect(download).not.toHaveBeenCalled()
     expect(await rows()).toEqual([[healthy, 'blocker.png']])
+  })
+
+  it('indexes the replacement’s next event and an explicit scan while retaining the old decision', async () => {
+    install(false, true)
+    writeCapture('decided.png', decisionImage)
+    latest(source).emitChange('rename', 'decided.png')
+    await vi.advanceTimersByTimeAsync(1500)
+    expect(await finishScan(1)).toMatchObject({ indexed: 1 })
+    const [{ hash }] = await triageItems()
+    expect(await handlers.get('triage:decide')!(event, hash, 'exclude')).toMatchObject({ state: 'excluded' })
+    const well = join(scratch, 'well')
+    const decision = await getTriageDecision(well, hash)
+    expect(decision).toMatchObject({ state: 'excluded' })
+
+    const replacement = join(scratch, 'replacement')
+    mkdirSync(replacement)
+    chooseFolder.mockResolvedValue({ canceled: false, filePaths: [replacement] })
+    writeCapture('queued.png')
+    const result = await queueBehindHealthyScan('queued.png', async () => {
+      expect(await handlers.get('settings:replace-capture-source')!(event, source)).toEqual({ ok: true })
+      expect(folderStatus()).toBeUndefined()
+      await vi.waitFor(() => expect(scan.mock.calls.at(-1)?.[2]).toBe(replacement))
+      expect(scan.mock.calls.at(-1)?.[4]).toMatchObject({ onlyChanged: true, downloadRoot: null })
+    })
+    expect(result).toMatchObject({ skipped: true })
+    expect(await finishScan(4)).toMatchObject({ indexed: 0, total: 0 })
+    expect(await rows()).toEqual([[healthy, 'blocker.png'], [source, 'decided.png']])
+
+    writeCapture('replacement-event.png', image, replacement)
+    latest(replacement).emitChange('rename', 'replacement-event.png')
+    await vi.advanceTimersByTimeAsync(1500)
+    expect(await finishScan(5)).toMatchObject({ indexed: 1, total: 1 })
+    expect(scan.mock.calls.at(-1)?.[2]).toBe(replacement)
+    expect(await rows()).toEqual([[healthy, 'blocker.png'], [source, 'decided.png'], [replacement, 'replacement-event.png']])
+
+    writeCapture('manual.png', image, healthy)
+    expect(await handlers.get('triage:scan')!(event)).toMatchObject({ ok: true, indexed: 1, total: 3 })
+    expect(scan.mock.calls.slice(-2).map(([, , path]) => path)).toEqual([replacement, healthy])
+    expect(await rows()).toEqual([
+      [healthy, 'blocker.png'], [source, 'decided.png'], [healthy, 'manual.png'], [replacement, 'replacement-event.png']
+    ])
+    expect(await getTriageDecision(well, hash)).toEqual(decision)
+    expect(await triageItems()).toContainEqual(expect.objectContaining({ source, filename: 'decided.png', hash, state: 'excluded' }))
   })
 
   it('recovers a silent screenshot after it settles and skips a subsequent unchanged listing', async () => {
