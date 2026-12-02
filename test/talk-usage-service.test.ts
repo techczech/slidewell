@@ -70,6 +70,69 @@ function harness(over: Partial<TalkUsageDeps> = {}) {
 }
 
 describe('talk usage service: one queue for switches and scans', () => {
+  it.each([false, true])('publishes the saved map before the first scan on reopen (vault replaced: %s)', async (replaceVault) => {
+    const vault = fresh('restart-vault')
+    const well = fresh('restart-well')
+    const id = 'aaaaaaa'
+    const outline = 'sample-outline.md'
+    const before = { title: 'First invented talk', relPath: outline, slide: 1 }
+    const after = { ...before, title: 'Second invented talk' }
+    const writeVault = (title: string): void => {
+      mkdirSync(join(vault, '_assets'), { recursive: true })
+      writeFileSync(join(vault, '_assets', `img-${id}.png`), 'invented')
+      writeFileSync(join(vault, outline), `---\ntitle: ${title}\nauto_title_slide: false\n---\n\n### One\n![](assets/img-${id}.png)\n`)
+    }
+    const deps = {
+      wellRoot: () => well,
+      vaultRoot: () => vault,
+      watch: () => ({ close: () => undefined }),
+      notify: () => undefined
+    }
+    writeVault(before.title)
+    const first = createTalkUsageService(deps)
+    try {
+      await first.sync()
+      await first.idle()
+      expect(first.usage().get(id)).toEqual([before])
+      expect((await loadUsage(well, vault)).get(id)).toEqual([before])
+    } finally {
+      first.close()
+    }
+
+    if (replaceVault) {
+      renameSync(vault, vault + '-first')
+      writeVault(after.title)
+    }
+    const started = gate()
+    const resume = gate()
+    const publications: UsageMap[] = []
+    const reopened = createTalkUsageService({
+      ...deps,
+      notify: () => { publications.push(reopened.usage()) },
+      scan: async (...args) => {
+        started.open()
+        await resume.wait
+        return scanTalkUsage(...args)
+      }
+    })
+    try {
+      await reopened.sync()
+      await started.wait
+      // Characterise the bug: even a replacement vault publishes the first vault's map here.
+      // The new scan cannot have affected either the notification or the map at this point.
+      expect(publications).toHaveLength(1)
+      expect(publications[0].get(id)).toEqual([before])
+      expect(reopened.usage()).toBe(publications[0])
+      resume.open()
+      await reopened.idle()
+      expect(reopened.usage().get(id)).toEqual([replaceVault ? after : before])
+    } finally {
+      resume.open()
+      await reopened.idle()
+      reopened.close()
+    }
+  })
+
   it('starts exactly one watcher and publishes real usage when the configured vault arrives after startup', async () => {
     vi.useFakeTimers()
     const vault = join(fresh('mount'), 'vault')
