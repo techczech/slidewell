@@ -135,19 +135,24 @@ export function writableUnderRoots(abs: string, roots: string[]): boolean {
  * below it stay inside. Checked before every mkdir of a fetch. Refuses a relative path or one with a '..' segment.
  */
 export function makeableUnderRoots(dir: string, roots: string[]): boolean {
+  return writableParentUnderRoots(dir, roots) !== null
+}
+
+/** The existing authorised ancestor whose identity a pending cache fetch needs to retain. */
+export function writableParentUnderRoots(dir: string, roots: string[]): string | null {
   const plain = plainWritePath(dir)
-  if (plain === null) return false
+  if (plain === null) return null
   let d = plain
   for (;;) {
-    if (existsSync(d)) return folderUnderRoots(d, roots)
+    if (existsSync(d)) return folderUnderRoots(d, roots) ? d : null
     try {
       lstatSync(d)
-      return false // a dangling link on the way
+      return null // a dangling link on the way
     } catch {
       // not there yet: made by the fetch
     }
     const up = dirname(d)
-    if (up === d) return false
+    if (up === d) return null
     d = up
   }
 }
