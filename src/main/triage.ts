@@ -292,14 +292,16 @@ export function restoreReviewAnswer(
  * hash, the text read from the picture and every other column stay as the scan wrote them (a later scan of a changed
  * file rewrites the row as usual). Returns how many rows changed. No file is read or touched.
  */
-export function setTriageOffline(wellRoot: string, source: string, relPath: string, offline: boolean): number {
+export function setTriageOffline(wellRoot: string, source: string, relPath: string, offline: boolean, hash: string | null = null): number {
   const file = triageDb(wellRoot)
   if (!existsSync(file)) return 0
   const db = new DatabaseSync(file)
   try {
     db.exec('PRAGMA busy_timeout=5000;')
     const flag = offline ? '1' : '0'
-    const r = db.prepare('UPDATE triage_fts SET offline = ? WHERE source = ? AND rel_path = ? AND offline IS NOT ?').run(flag, source, relPath, flag)
+    const r = db.prepare(`UPDATE triage_fts SET offline = ?
+      WHERE source = ? AND rel_path = ? AND offline IS NOT ? AND (? IS NULL OR hash = ?)`)
+      .run(flag, source, relPath, flag, hash, hash)
     return Number(r.changes)
   } finally {
     db.close()
