@@ -1,6 +1,6 @@
 import { restartWork } from './restart-work'
 import { app, clipboard, dialog, ipcMain, type BrowserWindow, type WebContents } from 'electron'
-import { accessSync, constants, statSync, writeFileSync } from 'fs'
+import { accessSync, constants, mkdtempSync, rmdirSync, statSync, unlinkSync, writeFileSync } from 'fs'
 import { realpath } from 'node:fs/promises'
 import { homedir, tmpdir } from 'os'
 import { join } from 'path'
@@ -564,14 +564,21 @@ export function createCaptureSources({ readConfig, screenshotRootResolved }: Sou
     guardedHandle(ipcMain, fromMainWindow, 'well:add-from-clipboard', async () => {
       const img = clipboard.readImage()
       if (img.isEmpty()) return null
-      const tmp = join(tmpdir(), `sw-paste-${Date.now()}.png`)
+      let stage: string | undefined
       try {
-        writeFileSync(tmp, img.toPNG())
+        stage = mkdtempSync(join(tmpdir(), 'sw-paste-'))
+        const tmp = join(stage, 'capture.png')
+        writeFileSync(tmp, img.toPNG(), { flag: 'wx', mode: 0o600 })
         const res = await ingestScreenshot(archiveRoot(), wellRootResolved(), tmp, 'screenshot')
         if (res) pictureSearch?.poke()
         return res ? { id: res.id } : null
       } catch {
         return null
+      } finally {
+        if (stage) {
+          try { unlinkSync(join(stage, 'capture.png')) } catch { /* scratch cleanup is best effort */ }
+          try { rmdirSync(stage) } catch { /* remove only the empty directory we created */ }
+        }
       }
     })
     return { launchScan, refreshWatchers }
