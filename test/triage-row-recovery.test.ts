@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto'
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -36,7 +37,7 @@ async function fixture() {
       BEGIN SELECT RAISE(ABORT, 'injected capture publication failure'); END;`)
   await run(database, 'INSERT INTO triage_relocation_observations VALUES(?,?,?,?,?,?)',
     [first.rowid, first.hash, first.scanned_at, first.size, first.mtime, first.hash])
-  return { file, scan, rows, observations }
+  return { file, captures, database, scan, rows, observations }
 }
 
 it('keeps the old capture row and relocation observation when its replacement is refused', async () => {
@@ -53,4 +54,24 @@ it('keeps the old capture row and relocation observation when its replacement is
   expect(await rows()).toEqual(before)
   expect(await observations()).toEqual(remembered)
   expect(readFileSync(file, 'utf8')).toBe('replaced')
+})
+
+it('retries a refused replacement and indexes other names without stale observations', async () => {
+  const { file, captures, database, scan, rows, observations } = await fixture()
+  const [first] = await rows()
+  writeFileSync(file, 'replaced')
+  utimesSync(file, 1, 1)
+  await expect(scan()).rejects.toThrow('injected capture publication failure')
+
+  const name = "l'été.png"
+  const later = 'the next capture'
+  writeFileSync(file, later)
+  utimesSync(file, 2, 2)
+  writeFileSync(join(captures, name), 'a separate screenshot')
+  await expect(scan()).resolves.toMatchObject({ indexed: 2, total: 2 })
+  const hash = createHash('sha256').update(later).digest('hex').slice(0, 12)
+  expect(hash).not.toBe(first.hash)
+  expect(await rows()).toEqual([expect.objectContaining({ hash })])
+  expect(await observations()).toEqual([])
+  expect(await query(database, 'SELECT rel_path FROM triage_fts WHERE rel_path = ?', [name])).toEqual([{ rel_path: name }])
 })
