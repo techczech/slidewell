@@ -2,6 +2,7 @@ import { describe, it, expect, beforeEach, afterEach } from 'vitest'
 import { mkdirSync, mkdtempSync, rmSync } from 'node:fs'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
+import { DatabaseSync } from 'node:sqlite'
 import { ImageEnumerator } from '../src/main/picture-search/enumeration'
 import { Indexer } from '../src/main/picture-search/indexer'
 import { PictureSearchEngine, UnreadableImageError, normalise, type Embedder } from '../src/main/picture-search/engine'
@@ -57,6 +58,33 @@ function rig(scan: { archive: (root: string) => Promise<IndexItem[]>; well?: () 
 }
 
 describe('archive switch while enumerating and indexing', () => {
+  it('keeps the previous index and its change history if the new archive root cannot be saved', () => {
+    const [indexed, failed] = slides(A, 'previous-talk', 2)
+    const well = { id: 'well:example', kind: 'well-image' as const, path: join(dir, 'well.webp'), size: 12, mtimeMs: 2 }
+    store.useArchiveRoot(A)
+    expect(store.put(indexed, Float32Array.from([1, 0]))).toBe(true)
+    expect(store.putFailure(failed, 'generated unreadable image')).toBe(true)
+    expect(store.put(well, Float32Array.from([0, 1]))).toBe(true)
+
+    const db = new DatabaseSync(join(dir, 'picture-search.db'))
+    try {
+      const history = () => db.prepare('SELECT * FROM vector_changes ORDER BY seq').all()
+      const before = history()
+      const fingerprints = store.fingerprints()
+      db.exec(`CREATE TRIGGER refuse_archive_root BEFORE UPDATE ON meta
+        WHEN NEW.key = 'slide_archive_root'
+        BEGIN SELECT RAISE(ABORT, 'test refuses archive root'); END`)
+
+      expect(() => store.useArchiveRoot(B)).toThrow('test refuses archive root')
+      expect(store.meta().slide_archive_root).toBe(A)
+      expect(store.fingerprints()).toEqual(fingerprints)
+      expect(store.get(indexed.id)?.vector).toEqual(Float32Array.from([1, 0]))
+      expect(history()).toEqual(before)
+    } finally {
+      db.close()
+    }
+  })
+
   it("reviewer's sequence: A's slow estimate finishing during B's pass leaves B indexed and no A rows", async () => {
     const configured = { root: A }
     const scanA = deferred<IndexItem[]>()
