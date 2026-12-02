@@ -1,5 +1,5 @@
 import { describe, it, expect, afterEach, vi } from 'vitest'
-import { mkdirSync, rmSync, writeFileSync } from 'node:fs'
+import { copyFileSync, mkdirSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 
@@ -215,6 +215,33 @@ describe('Not on this Mac: Download them', () => {
     expect(r).toMatchObject({ ok: true, total: 1, done: 0, failed: 0, cancelled: true })
     expect(svc.downloadStatus()).toBeNull()
     expect(svc.cancelDownload()).toBe(false)
+  })
+
+  it('does not record a download in a replacement well database', async () => {
+    const { w, cloud } = well()
+    const file = join(w, 'triage.db')
+    const saved = file + '.previous'
+    let replaced = false
+    const { svc } = service(w, cloud, {
+      download: async (abs) => {
+        if (!replaced) {
+          renameSync(file, saved)
+          copyFileSync(saved, file)
+          replaced = true
+        }
+        cloud.delete(abs)
+      }
+    })
+    expect(await svc.downloadNotOnMac()).toMatchObject({ ok: true, done: AWAY.length })
+    expect(replaced).toBe(true)
+    expect(flagOf(w, 'd2flag')).toBe('1')
+    expect(flagOf(w, 't1flag')).toBe('1')
+    const previous = new DatabaseSync(saved, { readOnly: true })
+    try {
+      expect(previous.prepare("SELECT offline FROM triage_fts WHERE hash = 'd2flag'").get()).toEqual({ offline: '1' })
+    } finally {
+      previous.close()
+    }
   })
 
   it('says so in plain words when there is nothing to download', () => {
