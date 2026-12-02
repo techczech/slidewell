@@ -2,7 +2,7 @@ import { describe, it, expect, beforeAll, afterAll } from 'vitest'
 import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from 'node:fs'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
-import { renderPath, slideStructure } from '../src/main/archive'
+import { deckDetail, renderPath, slideImages, slideStructure } from '../src/main/archive'
 
 // Fixture archive laid out the way ppt-archive's tools/renders writes it:
 // extracted/<id>/renders/slide_NNNN.webp (NNNN = 1-based page) + renders.json (slide_order → page).
@@ -51,6 +51,20 @@ describe('renderPath', () => {
 })
 
 describe('slideStructure', () => {
+  it('keeps readable sections when an earlier saved section is malformed', () => {
+    const id = 'partly-damaged'
+    const extracted = join(root, 'extracted', id)
+    mkdirSync(extracted, { recursive: true })
+    const slide = { order: 0, title: 'Earlier numbered slide', blocks: [{ type: 'image', src: 'fixture.png' }] }
+    const doc = { sections: [null, { slides: true }, { slides: [slide] }, { slides: [] }] }
+    writeFileSync(join(extracted, 'presentation.json'), JSON.stringify(doc))
+    writeFileSync(join(extracted, 'fixture.png'), 'generated image')
+
+    expect(JSON.parse(slideStructure(root, id, 0) ?? '{}')).toEqual(slide)
+    expect(slideImages(root, id, 0)).toEqual([{ src: 'fixture.png', absPath: join(extracted, 'fixture.png') }])
+    expect(deckDetail(root, join(root, 'cache'), id)).toMatchObject({ slideCount: 1 })
+  })
+
   it('returns the node whose order matches, not the next one', () => {
     expect(JSON.parse(slideStructure(root, 'one-based', 1) ?? '{}').order).toBe(1)
     expect(JSON.parse(slideStructure(root, 'zero-based', 0) ?? '{}').order).toBe(0)
