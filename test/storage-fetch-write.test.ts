@@ -1,5 +1,5 @@
 import { describe, it, expect, afterEach, vi } from 'vitest'
-import { linkSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { linkSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fetchFromR2 } from '../src/main/storage'
@@ -165,4 +165,22 @@ it('checks the destination before the compatibility rename when linking is unsup
   expect(await fetchFromR2(cfg, creds, 'slidewell/well/existing.png', competing, [root])).toBe(true)
   expect(readFileSync(competing)).toEqual(local)
   expect(readdirSync(root).sort()).toEqual(['empty.png', 'existing.png'])
+})
+
+it('refuses a cache fetch if its destination folder is replaced at the same path', async () => {
+  const root = scratch()
+  const folder = join(root, 'generated-folder')
+  const previous = join(root, 'previous-folder')
+  const dest = join(folder, 'made-up.png')
+  mkdirSync(folder)
+  writeFileSync(join(folder, 'old.txt'), 'generated previous folder')
+  stubDownload(Buffer.from('generated body'), () => {
+    renameSync(folder, previous)
+    mkdirSync(folder)
+    writeFileSync(join(folder, 'new.txt'), 'generated replacement folder')
+  })
+  expect(await fetchFromR2(cfg, creds, 'slidewell/well/generated-folder/made-up.png', dest, [root])).toBe(false)
+  expect(readdirSync(folder)).toEqual(['new.txt'])
+  expect(readFileSync(join(folder, 'new.txt'), 'utf8')).toBe('generated replacement folder')
+  expect(readFileSync(join(previous, 'old.txt'), 'utf8')).toBe('generated previous folder')
 })
