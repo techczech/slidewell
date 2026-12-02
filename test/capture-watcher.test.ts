@@ -5,7 +5,9 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { AppHandle } from '../src/main/app-handle'
+import { query } from '../src/main/sqlite'
 import { getTriageDecision, scanTriageSource } from '../src/main/triage'
+import { triageDb } from '../src/main/triage-store'
 import type { CaptureFolderStatus, TriageItem } from '../src/preload'
 
 const { watch, ocrImage, download, chooseFolder } = vi.hoisted(() => ({
@@ -220,7 +222,7 @@ describe('capture sources through the watcher, scanner and Triage IPC', () => {
     expect(await rows()).toEqual([[healthy, 'blocker.png']])
   })
 
-  it('continues old-source work when Settings removes a source during its active download', async () => {
+  it.each(['succeeds', 'fails'])('drops an active download that %s after Settings removes its source', async (outcome) => {
     install()
     writeCapture('decision.png', decisionImage)
     latest(source).emitChange('rename', 'decision.png')
@@ -235,13 +237,14 @@ describe('capture sources through the watcher, scanner and Triage IPC', () => {
     writeCapture('1-committed.png')
     const held = writePlaceholder('2-held.png')
     writeCapture('3-local.png')
-    const later = writePlaceholder('4-offline.png')
+    writePlaceholder('4-offline.png')
     const opened = vi.spyOn(fs, 'open')
     const started = Promise.withResolvers<string>()
     const release = Promise.withResolvers<void>()
     download.mockImplementationOnce(async (path: string) => {
       started.resolve(path)
       await release.promise
+      if (outcome === 'fails') throw new Error('Invented late download failure')
       writeFileSync(path, image)
     })
     latest(source).emitChange('rename', '2-held.png')
@@ -258,12 +261,11 @@ describe('capture sources through the watcher, scanner and Triage IPC', () => {
       await active
     }
 
-    expect(download.mock.calls.map(([path]) => path)).toEqual([held, later])
-    expect(opened.mock.calls.map(([path]) => path)).toEqual([held, join(source, '3-local.png')])
-    expect(await rows()).toEqual([
-      [source, '1-committed.png'], [source, '2-held.png'], [source, '3-local.png'],
-      [source, '4-offline.png'], [source, 'decision.png']
-    ])
+    expect(await active).toMatchObject({ skipped: true })
+    expect(download.mock.calls.map(([path]) => path)).toEqual([held])
+    expect(opened).not.toHaveBeenCalled()
+    expect(await rows()).toEqual([[source, '1-committed.png'], [source, 'decision.png']])
+    expect(await query(triageDb(well), 'SELECT * FROM download_backoff WHERE source = ?', [source])).toEqual([])
     expect(await getTriageDecision(well, hash)).toEqual(decision)
   })
 

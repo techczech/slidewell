@@ -23,7 +23,7 @@ export function downloadBackoffMs(failures: number): number {
 // the whole scan — the caller degrades a null to a "not downloaded" row. A path is opened with
 // O_NOFOLLOW|O_NONBLOCK and read only if fstat shows a regular file; a downloaded file is passed as
 // the descriptor openDownloaded checked, so it is never reopened by path. The handle is closed here.
-async function hashFile(file: string | FileHandle, timeoutMs = 15000): Promise<string | null> {
+async function hashFile(file: string | FileHandle, sourceCurrent: () => boolean): Promise<string | null> {
   let fh: FileHandle
   if (typeof file === 'string') {
     try {
@@ -37,6 +37,10 @@ async function hashFile(file: string | FileHandle, timeoutMs = 15000): Promise<s
       return null
     }
   } else fh = file
+  if (!sourceCurrent()) {
+    await fh.close().catch(() => undefined)
+    return null
+  }
   return new Promise((resolve) => {
     const h = createHash('sha256')
     const s = fh.createReadStream({ start: 0, autoClose: true })
@@ -45,7 +49,7 @@ async function hashFile(file: string | FileHandle, timeoutMs = 15000): Promise<s
       s.destroy()
       resolve(v)
     }
-    const t = setTimeout(() => done(null), timeoutMs)
+    const t = setTimeout(() => done(null), 15_000)
     s.on('data', (d) => h.update(d))
     s.on('end', () => done(h.digest('hex').slice(0, 12)))
     s.on('error', () => done(null))
@@ -116,7 +120,7 @@ function relocationMatcher(prior: ScanRow[], previousSources: readonly string[])
   }
 }
 
-async function applyCaptureUpdates(db: string, sourceRoot: string, updates: CaptureUpdate[]): Promise<boolean> {
+async function applyCaptureUpdates(db: string, sourceRoot: string, updates: CaptureUpdate[], sourceCurrent: () => boolean): Promise<boolean> {
   const statements: string[] = []
   for (const { file, row, offline, contentHash, enrichment } of updates) {
     let st
@@ -147,6 +151,7 @@ async function applyCaptureUpdates(db: string, sourceRoot: string, updates: Capt
     // The well may be reached through a directory alias, such as macOS's /tmp.
     // Resolve its directory and keep runScript's no-follow check on the database file.
     const directory = await fsp.realpath(dirname(db))
+    if (!sourceCurrent()) return false
     await runScript(join(directory, basename(db)), ['BEGIN IMMEDIATE;', ...statements, 'COMMIT;'].join('\n'), 60_000)
   }
   return statements.length === updates.length * 2
@@ -168,7 +173,7 @@ export interface ScanOptions {
   previousSources?: readonly string[]
   /** The safety net can stop after enumerating unchanged files. */
   onlyChanged?: boolean
-  /** Check the captured source authority when this scan acquires the shared queue. */
+  /** Check the captured source authority at queue entry and while the scan is active. */
   canStart?: () => boolean
   /** A queued safety-net scan may outlive its source configuration. */
   isCurrent?: () => boolean
@@ -239,7 +244,8 @@ async function scanTriageSourceNow(
   opts: ScanOptions
 ): Promise<ScanResult> {
   const skipped = { indexed: 0, total: 0, offline: 0, skipped: true } as const
-  if (opts.canStart?.() === false || opts.isCurrent?.() === false) return skipped
+  const sourceCurrent = opts.canStart ?? (() => true)
+  if (!sourceCurrent() || opts.isCurrent?.() === false) return skipped
   if (!existsSync(sourceRoot)) return { indexed: 0, total: 0, offline: 0 }
   const excludeDir = opts.excludeDir ?? null
   const db = triageDb(wellRoot)
@@ -248,7 +254,10 @@ async function scanTriageSourceNow(
   const settledBefore = Date.now() - CAPTURE_SETTLE_MS
   const walked: string[] = []
   if (opts.onlyChanged) {
-    for await (const { abs } of walkAsync(sourceRoot, !opts.namedOnly, excludeDir)) walked.push(abs)
+    for await (const { abs } of walkAsync(sourceRoot, !opts.namedOnly, excludeDir)) {
+      if (!sourceCurrent()) return skipped
+      walked.push(abs)
+    }
   } else {
     for (const { abs } of walk(sourceRoot, !opts.namedOnly, excludeDir)) walked.push(abs)
   }
@@ -266,6 +275,7 @@ async function scanTriageSourceNow(
     const kind = VIDEO_EXT.has(ext) ? 'video' : IMAGE_EXT.has(ext) ? 'image' : null
     if (!kind) continue
     if (opts.namedOnly && !parseName(abs)) continue
+    if (opts.onlyChanged && !sourceCurrent()) return skipped
     try {
       const st = opts.onlyChanged ? await fsp.stat(abs) : statSync(abs)
       if (opts.onlyChanged && st.mtimeMs > settledBefore) continue
@@ -275,7 +285,7 @@ async function scanTriageSourceNow(
     }
     if (!opts.onlyChanged && files.length % 200 === 0) onProgress?.(`found ${files.length} media files…`)
   }
-  if (opts.isCurrent?.() === false) return skipped
+  if (!sourceCurrent() || opts.isCurrent?.() === false) return skipped
   // Record what this scan saw before reading any bytes. Files that arrive during the scan
   // will change the next listing, even if the watcher misses their events.
   const listing = opts.listing
@@ -286,6 +296,7 @@ async function scanTriageSourceNow(
   if (opts.onlyChanged && listing && listing.fingerprint === fingerprint && existsSync(db)) return skipped
 
   onProgress?.(`found ${files.length} media files — reading…`)
+  if (!sourceCurrent()) return skipped
   await ensureTriage(wellRoot)
   // The row's original mtime remains its capture date. The observation supplies the
   // metadata of the file at its current location, including across process restarts.
@@ -355,6 +366,7 @@ async function scanTriageSourceNow(
   let offlineN = 0
   let i = 0
   for (const f of files) {
+    if (!sourceCurrent()) return skipped
     i++
     const sig = `${f.size}:${f.mtime}`
     const key = `${sourceRoot}\0${f.rel}`
@@ -371,13 +383,17 @@ async function scanTriageSourceNow(
     let row = metadataMoves.get(f)
     let contents: string | null | undefined
     if (!f.offline && !row && !previous && matcher?.hasCandidates()) {
-      contents = await hashFile(f.abs)
+      contents = await hashFile(f.abs, sourceCurrent)
+      if (!sourceCurrent()) return skipped
       if (contents) row = matcher.byHash(contents, f.rel)
     }
     if (row) {
       // Rows first seen as placeholders retain their decision key. Verify any bytes
       // now available so a later import can safely link that decision to its copy.
-      if (!f.offline && row.hash.startsWith('p:') && !row.content_hash && contents === undefined) contents = await hashFile(f.abs)
+      if (!f.offline && row.hash.startsWith('p:') && !row.content_hash && contents === undefined) {
+        contents = await hashFile(f.abs, sourceCurrent)
+        if (!sourceCurrent()) return skipped
+      }
       const offline = f.offline || contents === null
       if (offline) offlineN++
       updates.push({ file: f, row, offline, contentHash: contents ?? row.content_hash })
@@ -391,19 +407,29 @@ async function scanTriageSourceNow(
         let failed = false
         try {
           onProgress?.(`downloading ${basename(f.abs)}…`)
+          if (!sourceCurrent()) return skipped
           const before = lstatSync(f.abs, { bigint: true }) // the very path, never through a link
           if (!before.isFile()) throw Object.assign(new Error('not a regular file'), { code: 'ENOTREG' })
           const identity: FileIdentity = { dev: before.dev, ino: before.ino }
           const where = { root: downloadRoot, exclude: excludeDir }
           await downloadWithDeadline(f.abs, download, { timeoutMs: opts.downloadTimeoutMs ?? 60_000, signal: opts.signal, identity, ...where })
+          if (!sourceCurrent()) return skipped
           // read afterwards only through a descriptor checked to be that same file, still inside the root
           downloaded = await openDownloaded(f.abs, { identity, ...where })
-          f.offline = false
-          failuresInARow = 0
-          await clearFailures(f.rel)
+          if (sourceCurrent()) {
+            f.offline = false
+            failuresInARow = 0
+            await clearFailures(f.rel)
+          }
         } catch (e) {
           if ((e as NodeJS.ErrnoException)?.code === 'ABORT_ERR') downloads = false
           else failed = true // this file stays "not downloaded"; later files are still tried
+        }
+        // A completed or refused download can outlive its source. Drop that result
+        // before opening another file or changing this source's backoff or Triage rows.
+        if (!sourceCurrent()) {
+          await downloaded?.close().catch(() => undefined)
+          return skipped
         }
         if (failed) {
           failuresInARow++
@@ -414,7 +440,8 @@ async function scanTriageSourceNow(
       }
     }
     const pathId = (): string => 'p:' + createHash('sha256').update(`${f.rel}:${sig}`).digest('hex').slice(0, 11)
-    const contentHash = f.offline ? null : (contents !== undefined ? contents : await hashFile(downloaded ?? f.abs))
+    const contentHash = f.offline ? null : (contents !== undefined ? contents : await hashFile(downloaded ?? f.abs, sourceCurrent))
+    if (!sourceCurrent()) return skipped
     // Keep the decision key for the same placeholder. Once bytes have been verified,
     // a different hash is a replacement even when the filesystem metadata matches.
     const retained = placeholder && (!contentHash || !placeholder.content_hash || placeholder.content_hash === contentHash)
@@ -428,12 +455,14 @@ async function scanTriageSourceNow(
       if (f.kind === 'video') {
         const posterAbs = join(postersDir(wellRoot), `${hash}.jpg`)
         if (existsSync(posterAbs) || (await makePoster(f.abs, posterAbs))) {
+          if (!sourceCurrent()) return skipped
           posterRel = relative(wellRoot, posterAbs)
           ocr = await ocrImage(archiveRoot, posterAbs)
         }
       } else {
         ocr = await ocrImage(archiveRoot, f.abs)
       }
+      if (!sourceCurrent()) return skipped
       indexed++
     }
     if (retained) {
@@ -456,8 +485,9 @@ async function scanTriageSourceNow(
     }
     if (i % 3 === 0 || i === files.length) onProgress?.(`processed ${i}/${files.length} · ${indexed} read · ${offlineN} not downloaded`)
   }
-  if (updates.length && opts.isCurrent?.() === false) return skipped
-  const applied = await applyCaptureUpdates(db, sourceRoot, updates)
+  if (!sourceCurrent() || (updates.length && opts.isCurrent?.() === false)) return skipped
+  const applied = await applyCaptureUpdates(db, sourceRoot, updates, sourceCurrent)
+  if (!sourceCurrent()) return skipped
   if (listing) listing.fingerprint = applied ? fingerprint : undefined
   onProgress?.(`done — ${indexed} read, ${offlineN} not downloaded, ${files.length} total`)
   return { indexed, total: files.length, offline: offlineN }
