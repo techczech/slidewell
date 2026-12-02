@@ -25,7 +25,7 @@ import type { ReviewActResult, ReviewAnswersSince, ReviewDownloadProgress, Revie
 import { blindRescue, BLIND_SINCE_DEFAULT, kindOf } from './rescue'
 import { CARDS_MAX, compareKeys, HASH, inSure, keysetPage, parseSure, pileKey, pileOf, planAction, summarise, teachKey, BIN_AFTER_DAYS, type PileKey, type SureRange, type PileView, type ReviewAction } from './piles'
 import { newestFirst, readReviewRows, timeOf, type ReviewRow } from './store'
-import { putTriageDecision, promoteTriageHashes, setTriageOffline, writeEmptiedMarkers, type PromoteResult, type TriageDecisionRow } from '../triage'
+import { putTriageDecision, promoteTriageHashes, restoreReviewAnswer, setTriageOffline, writeEmptiedMarkers, type PromoteResult, type TriageDecisionRow } from '../triage'
 import { downloadTargets, type DownloadLoopDeps, type DownloadTarget } from './download'
 import { checkedReviewWell, reviewWellToken, sameReviewWell, type ReviewWell } from './well-identity'
 import { NotOnMacCache } from './not-on-mac-cache'
@@ -499,8 +499,7 @@ export class ReviewService {
       // A well copy that the undone Keep created is left in place, and so is its well record: review
       // never deletes a file or a record. The decision goes back; the copy simply stays in the well.
       try {
-        await putTriageDecision(e.well.path, e.hash, e.prior)
-        this.withSorterStore((s) => s.setAnswer(e.hash, e.priorAnswer), e.well.path)
+        restoreReviewAnswer(e.well.path, e.hash, e.prior, e.priorAnswer)
       } catch {
         return { ok: false, hash: e.hash, message: 'Undo did not go through; press ⌘Z to try again.' }
       }
