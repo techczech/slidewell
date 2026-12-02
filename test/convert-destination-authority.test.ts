@@ -10,7 +10,7 @@ const { showMessageBox, showItemInFolder, extract } = vi.hoisted(() => ({
   showItemInFolder: vi.fn(),
   extract: vi.fn()
 }))
-const faults = vi.hoisted(() => ({ partialOutline: false }))
+const faults = vi.hoisted(() => ({ partialOutline: false, partialAsset: false }))
 vi.mock('node:fs', async (loadOriginal) => {
   const fs = await loadOriginal<typeof import('node:fs')>()
   return {
@@ -22,6 +22,14 @@ vi.mock('node:fs', async (loadOriginal) => {
         throw Object.assign(new Error('injected partial output'), { code: 'ENOSPC' })
       }
       return fs.writeFileSync(...args)
+    },
+    copyFileSync: (...args: Parameters<typeof fs.copyFileSync>) => {
+      const [source, destination] = args
+      if (faults.partialAsset && typeof source === 'string' && source.endsWith('/fixture.png')) {
+        fs.writeFileSync(destination, 'partial')
+        throw Object.assign(new Error('injected partial asset'), { code: 'ENOSPC' })
+      }
+      return fs.copyFileSync(...args)
     }
   }
 })
@@ -35,6 +43,7 @@ const fixtures: string[] = []
 afterEach(() => {
   for (const dir of fixtures.splice(0)) rmSync(dir, { recursive: true, force: true })
   faults.partialOutline = false
+  faults.partialAsset = false
   vi.resetAllMocks()
 })
 
@@ -54,7 +63,11 @@ function fixture(replaceDuringExtraction = false) {
   extract.mockImplementation(async (_python, _archive, step: { args: string[] }) => {
     const deck = join(step.args.at(-1)!, 'generated')
     mkdirSync(deck, { recursive: true })
-    writeFileSync(join(deck, 'presentation.json'), JSON.stringify({ metadata: { title: 'Generated slides' } }))
+    writeFileSync(join(deck, 'fixture.png'), 'invented new asset')
+    writeFileSync(join(deck, 'presentation.json'), JSON.stringify({
+      metadata: { title: 'Generated slides' },
+      sections: [{ slides: [{ content: [{ type: 'image', src: 'fixture.png' }] }] }]
+    }))
     if (replaceDuringExtraction) replace()
     return 0
   })
@@ -148,4 +161,17 @@ it('preserves an existing Outline when writing the new output fails partway thro
   expect(readFileSync(join(out, marker), 'utf8')).toBe('the already saved outline')
   expect(existsSync(join(out, 'deck-abstract.md'))).toBe(false)
   expect(showItemInFolder).not.toHaveBeenCalled()
+})
+
+it('keeps an old asset when reading a partial replacement fails', async () => {
+  const { out, run } = fixture()
+  const assets = join(out, 'assets')
+  const file = join(assets, 'fixture.png')
+  mkdirSync(assets)
+  writeFileSync(file, 'the previous complete asset')
+  faults.partialAsset = true
+
+  await expect(run()).resolves.toMatchObject({ ok: true })
+  expect(readFileSync(file, 'utf8')).toBe('the previous complete asset')
+  expect(readdirSync(assets)).toEqual(['fixture.png'])
 })
