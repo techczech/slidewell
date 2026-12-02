@@ -85,9 +85,9 @@ function ensureScriptDatabase(dbPath: string): void {
 /**
  * Execute a complete script exactly as written: no `?` placeholder substitution, so `?` inside the
  * script's own string literals stays data. The caller quotes every value itself (see `sqlString`).
- * Opened with -bail (the first failing statement stops the script, so an open transaction is never
- * committed), -nofollow (a symlinked database file, dangling or not, is refused rather than opened or
- * created at its target) and -safe (no ATTACH, no file-writing or shell dot-commands).
+ * First check the parent is canonical, then try an exclusive no-follow create. If the database
+ * already exists, require a regular file. Finally the CLI opens it with -bail (stop at the first
+ * failing statement), -nofollow and -safe (no ATTACH, file-writing or shell dot-commands).
  */
 export async function runScript(dbPath: string, script: string, timeoutMs = 8000): Promise<void> {
   ensureScriptDatabase(dbPath)
