@@ -263,3 +263,26 @@ it('preserves one recovery copy and logs once when a sync client rewrites the de
     log.mockRestore()
   }
 })
+
+it('keeps the previous well path available if publication of a verified replacement is refused', async () => {
+  const source = Buffer.from('generated complete capture')
+  const original = join(inbox, 'stage.png')
+  const store = join(well, 'images')
+  const dest = join(store, `screenshot--${digest(source).slice(0, 7)}.png`)
+  const previous = Buffer.from('generated earlier saved bytes')
+  mkdirSync(store)
+  writeFileSync(original, source)
+  ready(original)
+  writeFileSync(dest, previous)
+
+  const fs = await vi.importActual<typeof import('node:fs')>('node:fs')
+  vi.mocked(renameSync).mockImplementation((from, to) => {
+    if (to === dest) throw new Error('test refuses verified well media publication')
+    fs.renameSync(from, to)
+  })
+  expect(await drainInbox(archive, well)).toBe(0)
+  expect(existsSync(dest)).toBe(true)
+  expect(readFileSync(dest)).toEqual(previous)
+  expect(readFileSync(original)).toEqual(source)
+  expect(readdirSync(store).filter((name) => name.endsWith('.tmp.png'))).toEqual([])
+})
