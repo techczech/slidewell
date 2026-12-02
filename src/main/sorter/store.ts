@@ -506,7 +506,8 @@ export class SorterStore {
          reason = excluded.reason, rule = excluded.rule, sorter_version = excluded.sorter_version, model_id = excluded.model_id, proposed_at = excluded.proposed_at,
          decided_by = excluded.decided_by, decided_model = excluded.decided_model, run_id = excluded.run_id,
          throwaway_since = CASE WHEN excluded.proposal != 'throwaway' THEN NULL
-                                WHEN sorter_proposals.proposal = 'throwaway' AND sorter_proposals.throwaway_since IS NOT NULL THEN sorter_proposals.throwaway_since
+                                WHEN sorter_proposals.proposal = 'throwaway'
+                                  THEN COALESCE(sorter_proposals.throwaway_since, sorter_proposals.proposed_at)
                                 ELSE excluded.proposed_at END`
     )
     this.db.exec('BEGIN IMMEDIATE')
