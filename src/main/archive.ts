@@ -488,21 +488,30 @@ export async function searchArchive(
   return clusterHits(enriched)
 }
 
+// Each readable section contributes its own slides even if a sibling is damaged.
+function readSlideSections(root: string, deck: string): unknown[][] {
+  try {
+    const doc: unknown = JSON.parse(readFileSync(join(root, 'extracted', deck, 'presentation.json'), 'utf8'))
+    if (!doc || typeof doc !== 'object' || !('sections' in doc) || !Array.isArray(doc.sections)) return []
+    const sections: unknown[][] = []
+    for (const section of doc.sections) {
+      if (!section || typeof section !== 'object' || Array.isArray(section)) continue
+      const slides: unknown = section.slides
+      if (slides == null) sections.push([])
+      else if (Array.isArray(slides)) sections.push(slides)
+    }
+    return sections
+  } catch {
+    return []
+  }
+}
+
 /** The structured content of one slide (its presentation.json node), pretty-printed — for "copy structure". */
 export function slideStructure(root: string, deck: string, slideOrder: number | null): string | null {
   if (!deck) return null
-  const pj = join(root, 'extracted', deck, 'presentation.json')
-  let doc: { sections?: Array<{ slides?: unknown[] }> }
-  try {
-    doc = JSON.parse(readFileSync(pj, 'utf8'))
-  } catch {
-    return null
-  }
-  const slides: unknown[] = []
-  for (const section of doc.sections ?? []) for (const sl of section.slides ?? []) slides.push(sl)
+  const slides = readSlideSections(root, deck).flat()
   if (slides.length === 0) return null
-  const node = slideNode(slides, slideOrder)
-  return JSON.stringify(node, null, 2)
+  return JSON.stringify(slideNode(slides, slideOrder), null, 2)
 }
 
 /**
@@ -514,10 +523,7 @@ export function slideStructure(root: string, deck: string, slideOrder: number | 
 export function slideImages(root: string, deck: string, slideOrder: number | null): Array<{ absPath: string | null; src: string }> {
   if (!deck) return []
   try {
-    const doc = JSON.parse(readFileSync(join(root, 'extracted', deck, 'presentation.json'), 'utf8')) as { sections?: Array<{ slides?: unknown[] }> }
-    const slides: unknown[] = []
-    for (const s of doc.sections ?? []) for (const sl of s.slides ?? []) slides.push(sl)
-    const node = slideNode(slides, slideOrder)
+    const node = slideNode(readSlideSections(root, deck).flat(), slideOrder)
     if (!node) return []
     const srcs: string[] = []
     const walk = (o: unknown): void => {
@@ -729,17 +735,9 @@ export interface DeckDetail {
 export function deckDetail(root: string, cacheDir: string, pid: string): DeckDetail | null {
   if (!pid) return null
   const m = loadDeckMeta(root, cacheDir)[pid]
-  let sectionCount = 0
-  let slideCount = 0
-  try {
-    const doc = JSON.parse(readFileSync(join(root, 'extracted', pid, 'presentation.json'), 'utf8')) as {
-      sections?: Array<{ slides?: unknown[] }>
-    }
-    sectionCount = (doc.sections ?? []).length
-    for (const s of doc.sections ?? []) slideCount += (s.slides ?? []).length
-  } catch {
-    /* no json */
-  }
+  const sections = readSlideSections(root, pid)
+  const sectionCount = sections.length
+  const slideCount = sections.reduce((count, slides) => count + slides.length, 0)
   return {
     id: pid,
     title: m?.title || pid,
