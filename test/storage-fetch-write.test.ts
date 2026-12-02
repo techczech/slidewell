@@ -1,5 +1,5 @@
 import { describe, it, expect, afterEach, vi } from 'vitest'
-import { lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { linkSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fetchFromR2 } from '../src/main/storage'
@@ -18,12 +18,13 @@ vi.mock('node:fs', async (importOriginal) => {
     const len = Math.floor((length ?? buf.length - off) / 2)
     return fs.writeSync(fd, buf, off, len)
   }) as typeof fs.writeSync
-  return { ...fs, default: { ...fs, writeSync }, writeSync }
+  return { ...fs, default: { ...fs, writeSync }, linkSync: vi.fn(fs.linkSync), writeSync }
 })
 
 const dirs: string[] = []
 afterEach(() => {
   shortWrite = false
+  vi.mocked(linkSync).mockReset()
   vi.unstubAllGlobals()
   for (const d of dirs.splice(0)) rmSync(d, { recursive: true, force: true })
 })
@@ -146,4 +147,22 @@ it('uses a local file that arrives while a cache miss is still downloading', asy
   expect(await fetchFromR2(cfg, creds, 'slidewell/well/local.png', dest, [root])).toBe(true)
   expect(readFileSync(dest)).toEqual(newer)
   expect(readdirSync(root)).toEqual(['local.png'])
+})
+
+it('checks the destination before the compatibility rename when linking is unsupported', async () => {
+  const root = scratch()
+  const empty = join(root, 'empty.png')
+  const competing = join(root, 'existing.png')
+  const downloaded = Buffer.from('generated remote media')
+  const local = Buffer.from('generated newer local media')
+  vi.mocked(linkSync).mockImplementation(() => {
+    throw Object.assign(new Error('fixture has no hard links'), { code: 'ENOTSUP' })
+  })
+  stubDownload(downloaded)
+  expect(await fetchFromR2(cfg, creds, 'slidewell/well/empty.png', empty, [root])).toBe(true)
+  expect(readFileSync(empty)).toEqual(downloaded)
+  stubDownload(downloaded, () => writeFileSync(competing, local))
+  expect(await fetchFromR2(cfg, creds, 'slidewell/well/existing.png', competing, [root])).toBe(true)
+  expect(readFileSync(competing)).toEqual(local)
+  expect(readdirSync(root).sort()).toEqual(['empty.png', 'existing.png'])
 })
