@@ -44,3 +44,41 @@ it('publishes a screenshot row only if its source relation was saved', async () 
     } finally { db.close() }
   } finally { rmSync(scratch, { recursive: true, force: true }) }
 })
+
+it('keeps the existing index and source when re-import fails to save its relation', async () => {
+  const scratch = realpathSync(mkdtempSync(join(tmpdir(), 'sw-source-tx-')))
+  const well = join(scratch, 'well')
+  const first = join(scratch, 'first.mp4')
+  const next = join(scratch, 'later.mp4')
+  const tools = join(scratch, 'tools', 'ocr')
+  const bytes = Buffer.from('same generated capture bytes')
+  try {
+    mkdirSync(tools, { recursive: true })
+    writeFileSync(join(tools, 'vision_ocr'), "#!/bin/sh\nprintf '{}\\n'\n", { mode: 0o700 })
+    writeFileSync(first, bytes)
+    writeFileSync(next, bytes)
+    const stored = await ingestScreenshot(scratch, well, first)
+    const before = await searchWell(well, '')
+    expect(before).toEqual([expect.objectContaining({ id: stored?.id, notes: 'Captured file: first.mp4' })])
+    const db = new DatabaseSync(join(well, 'well.db'))
+    try {
+      db.exec(`CREATE TABLE again_fixture (refuse INTEGER);
+        INSERT INTO again_fixture VALUES (1);
+        CREATE TRIGGER refuse_another_link BEFORE INSERT ON well_sources
+        WHEN (SELECT refuse FROM again_fixture)
+        BEGIN SELECT RAISE(ABORT, 'test refuses relation during re-import'); END`)
+      const relation = () => db.prepare('SELECT well_id, source_hash FROM well_sources').all()
+      const linked = relation()
+      await expect(ingestScreenshot(scratch, well, next)).rejects.toThrow('test refuses relation during re-import')
+      expect(await searchWell(well, '')).toEqual(before)
+      expect(relation()).toEqual(linked)
+
+      db.exec('UPDATE again_fixture SET refuse = 0')
+      expect(await ingestScreenshot(scratch, well, next)).toMatchObject({ id: stored?.id, created: false })
+      expect((await searchWell(well, ''))[0].notes).toBe('Captured file: later.mp4')
+      expect(relation()).toEqual(linked)
+      expect(readFileSync(first)).toEqual(bytes)
+      expect(readFileSync(next)).toEqual(bytes)
+    } finally { db.close() }
+  } finally { rmSync(scratch, { recursive: true, force: true }) }
+})
