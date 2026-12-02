@@ -27,7 +27,7 @@ import { CARDS_MAX, compareKeys, HASH, inSure, keysetPage, parseSure, pileKey, p
 import { newestFirst, readReviewRows, timeOf, type ReviewRow } from './store'
 import { putTriageDecision, promoteTriageHashes, setTriageOffline, writeEmptiedMarkers, type PromoteResult, type TriageDecisionRow } from '../triage'
 import { downloadTargets, type DownloadLoopDeps, type DownloadTarget } from './download'
-import { checkedReviewWell, reviewWellToken, type ReviewWell } from './well-identity'
+import { checkedReviewWell, reviewWellToken, sameReviewWell, type ReviewWell } from './well-identity'
 import { NotOnMacCache } from './not-on-mac-cache'
 import { SorterStore } from '../sorter/store'
 import { SORTER_VERSION } from '../sorter/decide'
@@ -486,7 +486,7 @@ export class ReviewService {
     const entry = this.undoStack[this.undoStack.length - 1]
     if (!entry) return undefined
     const current = checkedReviewWell(this.deps.wellRoot())
-    if (current?.path === entry.well.path && current.device === entry.well.device && current.inode === entry.well.inode) {
+    if (sameReviewWell(current, entry.well)) {
       return entry
     }
     return undefined
@@ -564,11 +564,12 @@ export class ReviewService {
    */
   rescueBlind(token: string, since: string = BLIND_SINCE_DEFAULT): Promise<ReviewRescueResult> {
     return this.serial(() => {
+      const well = checkedReviewWell(this.deps.wellRoot())
       this.migrate()
       const r = this.rescuer().rescue(token, since)
       if (r.ok && r.reset) {
         const back = new Set(r.hashes)
-        this.undoStack = this.undoStack.filter((u) => !back.has(u.hash))
+        this.undoStack = this.undoStack.filter((u) => !sameReviewWell(u.well, well) || !back.has(u.hash))
         this.deps.changed?.()
       }
       if (r.retrain) {
@@ -625,7 +626,7 @@ export class ReviewService {
       const snapshot = bin.map((i) => ({ hash: i.row.hash, decision: i.row.decision ? { state: i.row.decision.state, decidedAt: i.row.decision.decidedAt, wellId: i.row.decision.wellId } : null }))
       const r = writeEmptiedMarkers(root, snapshot, this.now())
       const gone = new Set(r.emptied)
-      this.undoStack = this.undoStack.filter((u) => !gone.has(u.hash)) // an emptied item cannot be undone
+      this.undoStack = this.undoStack.filter((u) => !sameReviewWell(u.well, well) || !gone.has(u.hash)) // an emptied item cannot be undone
       this.deps.changed?.()
       const n = r.emptied.length
       const left = r.changed.length

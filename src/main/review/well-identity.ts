@@ -15,6 +15,11 @@ export function checkedReviewWell(root: string): ReviewWell | undefined {
   return undefined
 }
 
+export function sameReviewWell(first: ReviewWell | undefined, second: ReviewWell | undefined): boolean {
+  return first !== undefined && second !== undefined &&
+    first.path === second.path && first.device === second.device && first.inode === second.inode
+}
+
 export function reviewWellToken(
   well: ReviewWell | undefined,
   action: 'empty-bin' | 'blind-answers',
