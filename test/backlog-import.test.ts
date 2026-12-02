@@ -515,6 +515,8 @@ describe('backlog import (copy only) on scratch folders', () => {
 
     it('keeps the verified bytes in the earlier staging folder when the watched path is replaced mid-copy', async () => {
       const plan = await dryRun(env)
+      if (!plan.ok) throw new Error('Expected a generated backlog plan')
+      const firstBytes = readFileSync(plan.items[0].from)
       const original = join(root, 'Prior watched folder')
       const before = tree(env.desktopDir)
       let replaced = false
@@ -534,7 +536,7 @@ describe('backlog import (copy only) on scratch folders', () => {
       const previousStage = join(original, STAGING_DIR)
       const names = readdirSync(previousStage)
       expect(names).toHaveLength(1)
-      expect(readFileSync(join(previousStage, names[0]), 'utf8')).toBe('desk-1')
+      expect(readFileSync(join(previousStage, names[0]))).toEqual(firstBytes)
       expect(tree(env.desktopDir)).toEqual(before)
     })
 
