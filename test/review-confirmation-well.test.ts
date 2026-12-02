@@ -1,4 +1,4 @@
-import { mkdtempSync, rmSync } from 'node:fs'
+import { mkdtempSync, renameSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, expect, it } from 'vitest'
@@ -53,4 +53,29 @@ it.each(['Empty Bin', 'rescue blind answers'] as const)('refuses %s in another w
   expect(outcome.ok).toBe(false)
   expect(await getTriageDecision(replacement, hash)).toMatchObject({ state: 'excluded', decidedAt: at })
   expect(await getTriageDecision(earlier, hash)).toMatchObject({ state: 'excluded', decidedAt: at })
+})
+
+it('requires a new confirmation after replacing the well at the same path', async () => {
+  const first = await seedWell()
+  const other = await seedWell()
+  const parked = first + '-parked'
+  roots.push(parked)
+  const svc = new ReviewService({
+    wellRoot: () => first, archiveRoot: () => first, sourceRoot: () => null,
+    thumbUrl: () => null, now: () => Date.parse('2026-12-02T10:00:00.000Z')
+  })
+  const before = (await svc.piles()).bin
+  expect(before.total).toBe(1)
+
+  renameSync(first, parked)
+  renameSync(other, first)
+  expect(await svc.emptyBin(before.token!)).toMatchObject({ ok: false, emptied: 0 })
+  expect(await getTriageDecision(first, hash)).toMatchObject({ state: 'excluded', decidedAt: at })
+
+  const after = (await svc.piles()).bin
+  expect(after.total).toBe(1)
+  expect(after.token).not.toBe(before.token)
+  expect(await svc.emptyBin(after.token!)).toMatchObject({ ok: true, emptied: 1 })
+  expect(await getTriageDecision(first, hash)).toMatchObject({ state: 'emptied' })
+  expect(await getTriageDecision(parked, hash)).toMatchObject({ state: 'excluded', decidedAt: at })
 })
