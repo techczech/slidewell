@@ -213,6 +213,19 @@ async function verifySavedRecovery(dest: string, id: string, prefix: string, pre
   throw new Error('The well already holds a recovery copy for this ID.')
 }
 
+async function withWellStage(dest: string, work: (stage: string) => Promise<void>): Promise<void> {
+  const stage = join(dirname(dest), `.slidewell-${randomUUID()}.tmp${extname(dest)}`)
+  const fd = openSync(stage, 'wx')
+  activeWellTemps.add(stage)
+  try {
+    closeSync(fd)
+    await work(stage)
+  } finally {
+    activeWellTemps.delete(stage)
+    rmSync(stage, { force: true })
+  }
+}
+
 async function keepPrevious(dest: string, id: string, previous: PreviousCopy): Promise<void> {
   const directory = dirname(dest)
   const ext = extname(dest)
@@ -224,10 +237,8 @@ async function keepPrevious(dest: string, id: string, previous: PreviousCopy): P
     return
   }
 
-  const stage = join(directory, `.slidewell-${randomUUID()}.tmp${ext}`)
-  activeWellTemps.add(stage)
-  try {
-    copyFileSync(dest, stage, constants.COPYFILE_EXCL | constants.COPYFILE_FICLONE)
+  await withWellStage(dest, async (stage) => {
+    copyFileSync(dest, stage, constants.COPYFILE_FICLONE)
     const candidate = fileStat(stage)
     if (!candidate || candidate.size !== previous.stat.size || await inspectCopy(stage, candidate) !== previous.digest) {
       throw new Error('The recovery copy did not verify.')
@@ -242,10 +253,7 @@ async function keepPrevious(dest: string, id: string, previous: PreviousCopy): P
       renameSync(stage, `${prefix}${date}-${randomUUID()}${ext}`)
     }
     syncPath(directory)
-  } finally {
-    activeWellTemps.delete(stage)
-    rmSync(stage, { force: true })
-  }
+  })
 }
 
 async function publishWellFile(
@@ -254,9 +262,7 @@ async function publishWellFile(
   verify?: { temp: (tmp: string) => Promise<void>; previous: PreviousCopy | undefined; id: string }
 ): Promise<void> {
   const directory = dirname(dest)
-  const tmp = join(directory, `.slidewell-${randomUUID()}.tmp${extname(dest)}`)
-  activeWellTemps.add(tmp)
-  try {
+  await withWellStage(dest, async (tmp) => {
     if ((await write(tmp)) === false) return
     syncPath(tmp)
     if (verify) {
@@ -272,10 +278,7 @@ async function publishWellFile(
     }
     renameSync(tmp, dest)
     syncPath(directory)
-  } finally {
-    activeWellTemps.delete(tmp)
-    rmSync(tmp, { force: true })
-  }
+  })
 }
 
 async function inspectCopy(path: string, before: BigIntStats): Promise<string> {
@@ -381,11 +384,11 @@ export async function ingestScreenshot(
   const notes = isVideo ? `Captured file: ${basename(srcPath)}` : ''
   const relPath = join('images', `${slug}--${id}.${ext}`)
   const dest = join(root, relPath)
-  const { created, stored } = await storeCopy(dest, BigInt(buf.length), digest, (tmp) => writeFileSync(tmp, buf, { flag: 'wx' }))
+  const { created, stored } = await storeCopy(dest, BigInt(buf.length), digest, (tmp) => writeFileSync(tmp, buf))
   const sidecar = join(root, 'images', `${slug}--${id}.yml`)
   if (!existsSync(sidecar)) {
     const yaml = [`id: ${id}`, `created: ${nowIso().slice(0, 10)}`, 'provenance: added', `source: ${source}`, 'alt: ""', 'caption: ""', 'tags: []', `notes: ${JSON.stringify(notes)}`].join('\n') + '\n'
-    await publishWellFile(sidecar, (tmp) => writeFileSync(tmp, yaml, { flag: 'wx' }))
+    await publishWellFile(sidecar, (tmp) => writeFileSync(tmp, yaml))
   }
   await upsert(root, { id, slug, ext, relPath, storeRoot: 'well', source, tags: '', notes, ocr: text })
   await recordSource(root, id, sourceHash)
@@ -401,10 +404,18 @@ export function findFfmpeg(): string {
 export function makePoster(srcAbs: string, destAbs: string): Promise<boolean> {
   const ff = findFfmpeg()
   const args = (ss: string): string[] => ['-loglevel', 'error', '-ss', ss, '-i', srcAbs, '-frames:v', '1', '-q:v', '3', '-y', destAbs]
+  const hasPoster = (): boolean => {
+    try {
+      const stat = statSync(destAbs, { throwIfNoEntry: false })
+      return Boolean(stat?.isFile() && stat.size > 0)
+    } catch {
+      return false
+    }
+  }
   return new Promise((resolve) => {
     execFile(ff, args('1'), { timeout: 25000 }, (err) => {
-      if (!err && existsSync(destAbs)) return resolve(true)
-      execFile(ff, args('0'), { timeout: 25000 }, (e2) => resolve(!e2 && existsSync(destAbs)))
+      if (!err && hasPoster()) return resolve(true)
+      execFile(ff, args('0'), { timeout: 25000 }, (e2) => resolve(!e2 && hasPoster()))
     })
   })
 }
@@ -437,13 +448,13 @@ export async function ingestVideo(archiveRoot: string, root: string, srcPath: st
   const slug = slugify(basename(srcPath).replace(/\.[^.]+$/, ''), 'video')
   const relPath = join('videos', `${slug}--${id}.${ext}`)
   const dest = join(root, relPath)
-  const { created, stored } = await storeCopy(dest, size, full, (tmp) => copyFileSync(srcPath, tmp, constants.COPYFILE_EXCL))
+  const { created, stored } = await storeCopy(dest, size, full, (tmp) => copyFileSync(srcPath, tmp))
   const poster = join(root, 'videos', `${slug}--${id}.jpg`)
   if (!existsSync(poster)) await publishWellFile(poster, (tmp) => makePoster(dest, tmp))
   const sidecar = join(root, 'videos', `${slug}--${id}.yml`)
   if (!existsSync(sidecar)) {
     const yaml = [`id: ${id}`, `created: ${nowIso().slice(0, 10)}`, 'provenance: added', 'source: triage', 'kind: video', 'alt: ""', 'caption: ""', 'tags: []', 'notes: ""'].join('\n') + '\n'
-    await publishWellFile(sidecar, (tmp) => writeFileSync(tmp, yaml, { flag: 'wx' }))
+    await publishWellFile(sidecar, (tmp) => writeFileSync(tmp, yaml))
   }
   const sourceHash = full.slice(0, 12)
   await recordSource(root, id, sourceHash)
