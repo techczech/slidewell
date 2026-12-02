@@ -1,5 +1,5 @@
 import { EventEmitter } from 'node:events'
-import { mkdirSync, mkdtempSync, renameSync, rmSync, utimesSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, promises as fs, renameSync, rmSync, utimesSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
@@ -66,7 +66,10 @@ function install(namedOnly = false, withHealthy = false) {
     fromAppWindow: () => true,
     archiveRoot: () => join(scratch, 'archive'),
     wellRootResolved: () => join(scratch, 'well'),
-    writeConfig: async () => ({ ok: true }),
+    writeConfig: async (patch) => {
+      Object.assign(config, patch)
+      return { ok: true }
+    },
     broadcast: send,
     swThumb: () => null,
     pictureSearch: null,
@@ -75,8 +78,8 @@ function install(namedOnly = false, withHealthy = false) {
   })
 }
 
-function writeCapture(filename: string, bytes = image) {
-  const path = join(source, filename)
+function writeCapture(filename: string, bytes = image, folder = source) {
+  const path = join(folder, filename)
   writeFileSync(path, bytes)
   const now = new Date()
   utimesSync(path, now, now)
@@ -92,6 +95,30 @@ async function finishScan(count: number) {
   const result = await scan.mock.results[count - 1].value
   await vi.advanceTimersByTimeAsync(0)
   return result
+}
+
+async function queueBehindHealthyScan(filename: string, whileQueued: () => Promise<void>) {
+  const release = Promise.withResolvers<void>()
+  const blocker = join(healthy, 'blocker.png')
+  writeCapture('blocker.png', image, healthy)
+  ocrImage.mockImplementationOnce(async () => {
+    await release.promise
+    return ''
+  })
+  try {
+    latest(healthy).emitChange('rename', 'blocker.png')
+    await vi.advanceTimersByTimeAsync(1500)
+    await vi.waitFor(() => expect(ocrImage).toHaveBeenCalledWith(join(scratch, 'archive'), blocker))
+    latest(source).emitChange('rename', filename)
+    await vi.advanceTimersByTimeAsync(1500)
+    await vi.waitFor(() => expect(scan.mock.calls.at(-1)?.[2]).toBe(source))
+    const queued: ReturnType<typeof scanTriageSource> = scan.mock.results.at(-1)!.value
+    await whileQueued()
+    return queued
+  } finally {
+    release.resolve()
+    await Promise.allSettled(scan.mock.results.map(({ value }) => value))
+  }
 }
 
 function folderStatus() {
@@ -125,6 +152,7 @@ describe('capture sources through the watcher, scanner and Triage IPC', () => {
     app.emit('will-quit')
     app.removeAllListeners()
     vi.useRealTimers()
+    vi.restoreAllMocks()
     rmSync(scratch, { recursive: true, force: true })
   })
 
@@ -143,6 +171,26 @@ describe('capture sources through the watcher, scanner and Triage IPC', () => {
     expect(scan.mock.calls[0][4]).toMatchObject({ namedOnly: true, onlyChanged: false, downloadRoot: source })
     expect(await rows()).toEqual([[source, screenshot]])
     expect(send.mock.calls.filter(([channel]) => channel === 'triage:changed')).toEqual([['triage:changed']])
+  })
+
+  it('reproduces a queued watcher scan opening a capture after its source is removed', async () => {
+    install(false, true)
+    const original = latest(source)
+    writeCapture('queued.png')
+    const capture = join(source, 'queued.png')
+    const open = vi.spyOn(fs, 'open')
+
+    const result = await queueBehindHealthyScan('queued.png', async () => {
+      expect(open.mock.calls.map(([path]) => path)).not.toContain(capture)
+      expect(await rows()).toEqual([])
+      expect(await handlers.get('settings:remove-capture-source')!(event, source)).toBe(true)
+      expect(folderStatus()).toBeUndefined()
+      expect(original.close).toHaveBeenCalledOnce()
+    })
+
+    expect(result).toMatchObject({ indexed: 1, total: 1 })
+    expect(open.mock.calls.map(([path]) => path)).toContain(capture)
+    expect(await rows()).toEqual([[healthy, 'blocker.png'], [source, 'queued.png']])
   })
 
   it('recovers a silent screenshot after it settles and skips a subsequent unchanged listing', async () => {
