@@ -1,7 +1,7 @@
 import { dialog, shell } from 'electron'
 import { existsSync, lstatSync, readdirSync } from 'fs'
 import { homedir } from 'os'
-import { basename, isAbsolute, join } from 'path'
+import { basename, dirname, isAbsolute, join } from 'path'
 import { CONVERSION_DESTINATION_CHANGED, convertPptxToOutline } from './convert'
 import { invalidateDeckMeta, setOwnerNames } from './deckmeta'
 import { cancelIngest, runIngest } from './ingest'
@@ -32,12 +32,20 @@ interface Dependencies {
   sendConvertLine: (line: string) => void
 }
 
-function conversionFolder(outDir: string): { path: string; identity: string | null } {
+function conversionFolder(outDir: string): { path: string; anchor: string; exists: boolean; identity: string } {
   if (!isAbsolute(outDir)) throw new Error('conversion destination is not absolute')
   const path = realFolder(outDir)
-  const entry = lstatSync(path, { bigint: true, throwIfNoEntry: false })
-  if (entry && !entry.isDirectory()) throw new Error('conversion destination is not a folder')
-  return { path, identity: entry ? `${entry.dev}:${entry.ino}` : null }
+  let anchor = path
+  let entry = lstatSync(anchor, { bigint: true, throwIfNoEntry: false })
+  const exists = entry !== undefined
+  while (!entry) {
+    const parent = dirname(anchor)
+    if (parent === anchor) throw new Error('conversion destination has no existing parent')
+    anchor = parent
+    entry = lstatSync(anchor, { bigint: true, throwIfNoEntry: false })
+  }
+  if (!entry.isDirectory()) throw new Error('conversion destination is not a folder')
+  return { path, anchor, exists, identity: `${entry.dev}:${entry.ino}` }
 }
 
 export function install(deps: Dependencies): void {
@@ -137,7 +145,7 @@ export function install(deps: Dependencies): void {
     let approved: ReturnType<typeof conversionFolder>
     try {
       approved = conversionFolder(opts.outDir)
-      if (approved.identity !== null && readdirSync(approved.path).length > 0) {
+      if (approved.exists && readdirSync(approved.path).length > 0) {
         const res = await dialog.showMessageBox({
           type: 'warning',
           buttons: ['Cancel', 'Write here anyway'],
@@ -153,7 +161,7 @@ export function install(deps: Dependencies): void {
     const destinationCurrent = (): boolean => {
       try {
         const now = conversionFolder(opts.outDir)
-        return now.path === approved.path && now.identity === approved.identity
+        return now.path === approved.path && now.anchor === approved.anchor && now.identity === approved.identity
       } catch {
         return false
       }
