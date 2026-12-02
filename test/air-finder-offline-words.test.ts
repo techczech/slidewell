@@ -232,9 +232,6 @@ test.skipIf(process.env.SLIDEWELL_FINDER_DOM !== '1')('a second library can sear
           return offlineTransaction(['previews', 'packs', 'operations'], 'readonly', (...stores) =>
             Promise.all(stores.map((store) => result(store.index('library').count(id)))))
         }, libraryId)
-        const oldCounts = await counts('fixture-library')
-        expect(oldCounts).toEqual([expect.any(Number), 1, 1])
-        expect(oldCounts[0]).toBeGreaterThan(0)
         await page.route('**/api/**', async (route) => {
           const url = new URL(route.request().url())
           const response = await second.request(url.pathname + url.search)
@@ -246,9 +243,12 @@ test.skipIf(process.env.SLIDEWELL_FINDER_DOM !== '1')('a second library can sear
         expect(await page.locator('#connection').textContent()).toBe('This is a different library from the one kept on this computer.')
         await search()
         await secondImage.click()
+        await page.waitForFunction(() => document.querySelector<HTMLImageElement>('#preview')!.naturalWidth > 0)
         expect(await page.locator('#source').textContent()).toContain('second-library')
         expect(await page.locator('#results time').count()).toBe(0)
-        expect(await counts('fixture-library')).toEqual(oldCounts)
+        expect(await page.getByRole('button', { name: /^lantern photo\b/ }).count()).toBe(0)
+        expect(await snapshotFinderStorage(page), 'live second-library results must leave kept storage untouched')
+          .toEqual(kept)
         const forget = page.getByRole('button', { name: 'Forget the kept copy' })
         const [retried] = await Promise.all([
           page.waitForResponse((response) => response.url().includes('/api/search?')), forget.click()
