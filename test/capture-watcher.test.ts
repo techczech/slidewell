@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto'
 import { EventEmitter } from 'node:events'
 import * as disk from 'node:fs'
 import { mkdirSync, mkdtempSync, promises as fs, renameSync, rmSync, statSync, truncateSync, utimesSync, writeFileSync } from 'node:fs'
@@ -161,7 +162,7 @@ describe('capture sources through the watcher, scanner and Triage IPC', () => {
     mkdirSync(healthy)
     mkdirSync(join(scratch, 'well'))
     scan.mockClear()
-    send.mockClear()
+    send.mockReset()
     ocrImage.mockClear()
     download.mockClear()
     chooseFolder.mockReset()
@@ -267,6 +268,53 @@ describe('capture sources through the watcher, scanner and Triage IPC', () => {
     expect(await rows()).toEqual([[source, '1-committed.png'], [source, 'decision.png']])
     expect(await query(triageDb(well), 'SELECT * FROM download_backoff WHERE source = ?', [source])).toEqual([])
     expect(await getTriageDecision(well, hash)).toEqual(decision)
+  })
+
+  it('stops between files on same-path replacement and indexes the next events from both sources', async () => {
+    const controller = install(false, true)
+    const original = latest(source)
+    const unchanged = latest(healthy)
+    const committed = ['1-first.png', '2-second.png', '3-third.png']
+    const sharedName = '4-shared-name.png'
+    for (const name of [...committed, sharedName]) writeCapture(name)
+    const opened = vi.spyOn(fs, 'open')
+    const replaced = vi.fn()
+    send.mockImplementation((channel: string, message?: unknown) => {
+      if (channel !== 'triage:progress' || typeof message !== 'string' || !message.startsWith('processed 3/4')) return
+      replaced()
+      renameSync(source, join(scratch, 'former-folder'))
+      mkdirSync(source)
+      writeCapture(sharedName, decisionImage)
+      writeCapture('5-new.png')
+      writeCapture('healthy.png', image, healthy)
+      controller.refreshWatchers()
+      opened.mockClear()
+      latest(source).emitChange('rename', '5-new.png')
+      latest(healthy).emitChange('rename', 'healthy.png')
+    })
+
+    original.emitChange('rename', sharedName)
+    await vi.advanceTimersByTimeAsync(1500)
+    expect(await finishScan(1)).toMatchObject({ skipped: true })
+    expect(replaced).toHaveBeenCalledOnce()
+    expect(opened).not.toHaveBeenCalled()
+    expect(await rows()).toEqual(committed.map((name) => [source, name]))
+    expect(original.close).toHaveBeenCalledOnce()
+    expect(latest(source)).not.toBe(original)
+    expect(handles.get(healthy)).toEqual([unchanged])
+    expect(unchanged.close).not.toHaveBeenCalled()
+
+    await vi.advanceTimersByTimeAsync(1500)
+    await finishScan(3)
+    expect(scan.mock.calls.slice(1).map(([, , path]) => path).sort()).toEqual([healthy, source])
+    expect(await rows()).toEqual([
+      ...committed.map((name) => [source, name]),
+      [source, sharedName], [source, '5-new.png'], [healthy, 'healthy.png']
+    ])
+    const replacementHash = createHash('sha256').update(decisionImage).digest('hex').slice(0, 12)
+    expect(await triageItems()).toContainEqual(expect.objectContaining({
+      source, filename: sharedName, hash: replacementHash
+    }))
   })
 
   it('skips a queued watcher scan before reading or downloading from a replacement at the same path', async () => {
