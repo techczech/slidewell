@@ -16,7 +16,7 @@
  * Teaching the sorter (ticket 22) adds reads only: teachQueue() (the doubtful screenshots he has not
  * decided, least sure first) and the same order for the overview's queue. A teaching answer is act().
  */
-import { existsSync } from 'node:fs'
+import { existsSync, realpathSync, statSync } from 'node:fs'
 import { join } from 'node:path'
 import { pictureChooser, type PictureChoice, type PictureState } from './picture'
 
@@ -73,7 +73,9 @@ type Scope = { sure?: SureRange; notOnMac?: boolean }
 type Choose = (hash: string, copies: ReviewRow['copies']) => PictureChoice
 
 type Item = { row: ReviewRow; view: PileView }
+type UndoWell = { path: string; device: bigint; inode: bigint }
 type UndoEntry = {
+  well: UndoWell
   /** Unique per act in this run of the app: the renderer matches an undo to its act by this, never by hash. */
   id: number
   hash: string
@@ -82,6 +84,17 @@ type UndoEntry = {
 }
 
 const UNDO_DEPTH = 50
+
+function checkedUndoWell(root: string): UndoWell | undefined {
+  try {
+    const path = realpathSync.native(root)
+    const db = statSync(join(path, 'triage.db'), { bigint: true })
+    if (db.isFile()) return { path, device: db.dev, inode: db.ino }
+  } catch {
+    return undefined
+  }
+  return undefined
+}
 
 /** The words for a retrain that broke without saying why (as the teaching round says it). */
 const RETRAIN_FAILED = 'The sorter could not retrain just now.'
@@ -129,8 +142,8 @@ export class ReviewService {
     return next
   }
 
-  private withSorterStore<T>(fn: (s: SorterStore) => T): T {
-    const s = new SorterStore(this.deps.wellRoot())
+  private withSorterStore<T>(fn: (s: SorterStore) => T, root = this.deps.wellRoot()): T {
+    const s = new SorterStore(root)
     try {
       return fn(s)
     } finally {
@@ -288,7 +301,7 @@ export class ReviewService {
         lastSortedAt: h.lastSortedAt,
         queue: this.taught(queue.slice(0, clampN(opts.queue, 50)), choose),
         confidentSample: confident.slice(0, clampN(opts.sample, 12)).map((i) => this.card(i, undefined, choose)),
-        canUndo: this.undoStack.length > 0,
+        canUndo: this.availableUndo() !== undefined,
         notOnMac: cloud,
         leaveOutNotOnMac: this.leaveOut()
       }
@@ -327,7 +340,7 @@ export class ReviewService {
         kept: first('kept', opts.kept),
         throwaway: first('throwaway', opts.throwaway),
         bin: { ...first('bin', opts.bin), token },
-        canUndo: this.undoStack.length > 0
+        canUndo: this.availableUndo() !== undefined
       }
     })
   }
@@ -450,6 +463,7 @@ export class ReviewService {
       const plan = planAction(it.view, action, this.now())
       if (plan.kind !== 'decide') return { ok: plan.kind === 'noop', hash, message: plan.reason, pile: it.view.pile as ReviewCard['pile'] }
       const root = this.deps.wellRoot()
+      const undoWell = checkedUndoWell(root)
       const d = it.row.decision
       const prior: TriageDecisionRow | null = d ? { state: d.state, decidedAt: d.decidedAt, wellId: d.wellId } : null
       const priorAnswer = it.row.answer ? { answer: it.row.answer, answeredAt: it.row.answeredAt ?? '', picture: it.row.answeredPicture } : null
@@ -469,24 +483,34 @@ export class ReviewService {
           message = r.gated ? 'Kept — a large video; add it with Import in Triage.' : 'Kept — the file is not on this Mac yet; it joins the well when Triage imports it.'
         }
       }
-      this.withSorterStore((s) => s.setAnswer(hash, { answer: plan.answer, answeredAt: plan.decidedAt, picture }))
+      this.withSorterStore((s) => s.setAnswer(hash, { answer: plan.answer, answeredAt: plan.decidedAt, picture }), root)
       const undoId = ++this.undoSeq
-      this.undoStack.push({ id: undoId, hash, prior, priorAnswer })
+      if (undoWell) this.undoStack.push({ id: undoId, well: undoWell, hash, prior, priorAnswer })
       if (this.undoStack.length > UNDO_DEPTH) this.undoStack.shift()
       this.deps.changed?.()
       return { ok: true, hash, message, pile: plan.state === 'selected' ? 'kept' : 'throwaway', undoId }
     })
   }
 
+  private availableUndo(): UndoEntry | undefined {
+    const entry = this.undoStack[this.undoStack.length - 1]
+    if (!entry) return undefined
+    const current = checkedUndoWell(this.deps.wellRoot())
+    if (current?.path === entry.well.path && current.device === entry.well.device && current.inode === entry.well.inode) {
+      return entry
+    }
+    return undefined
+  }
+
   undo(): Promise<ReviewUndoResult> {
     return this.serial(async () => {
-      const e = this.undoStack[this.undoStack.length - 1]
+      const e = this.availableUndo()
       if (!e) return { ok: false, message: 'Nothing to undo.' }
       // A well copy that the undone Keep created is left in place, and so is its well record: review
       // never deletes a file or a record. The decision goes back; the copy simply stays in the well.
       try {
-        await putTriageDecision(this.deps.wellRoot(), e.hash, e.prior)
-        this.withSorterStore((s) => s.setAnswer(e.hash, e.priorAnswer))
+        await putTriageDecision(e.well.path, e.hash, e.prior)
+        this.withSorterStore((s) => s.setAnswer(e.hash, e.priorAnswer), e.well.path)
       } catch {
         return { ok: false, hash: e.hash, message: 'Undo did not go through; press ⌘Z to try again.' }
       }
