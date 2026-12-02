@@ -112,3 +112,14 @@ it('refuses to create a new output under a parent replaced during extraction', a
   expect(showMessageBox).not.toHaveBeenCalled()
   expect(showItemInFolder).not.toHaveBeenCalled()
 })
+
+it('creates an absent output under its unchanged parent', async () => {
+  const { root, run } = fixture()
+  const parent = join(root, 'chosen-parent')
+  const target = join(parent, 'new-deck')
+  mkdirSync(parent)
+
+  await expect(run(target)).resolves.toMatchObject({ ok: true, outDir: target })
+  expect(readFileSync(join(target, 'new-deck-outline.md'), 'utf8')).toContain('Generated slides')
+  expect(showMessageBox).not.toHaveBeenCalled()
+})
