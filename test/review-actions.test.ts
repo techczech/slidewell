@@ -1,7 +1,7 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest'
 import { DatabaseSync } from 'node:sqlite'
 import { createHash } from 'node:crypto'
-import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import sharp from 'sharp'
@@ -609,4 +609,29 @@ it('preserves a different well’s decision and sorter answer when Review tries 
 
   well = originalWell
   expect(decision('hd2')).toEqual(original)
+})
+
+it('refuses Undo in a replacement database at the same path and can undo on return', async () => {
+  const accepted = await svc.act('hd2', 'throwaway')
+  expect(accepted.ok).toBe(true)
+  const previous = join(work, 'previous-well')
+  renameSync(well, previous)
+  mkdirSync(well)
+  copyFileSync(join(previous, 'triage.db'), join(well, 'triage.db'))
+  const replacementDecision = decision('hd2')
+  const replacementAnswer = proposal('hd2')
+
+  expect((await svc.overview()).canUndo).toBe(false)
+  expect((await svc.piles()).canUndo).toBe(false)
+  expect(await svc.undo()).toMatchObject({ ok: false })
+  expect(decision('hd2')).toEqual(replacementDecision)
+  expect(proposal('hd2')).toEqual(replacementAnswer)
+
+  renameSync(well, join(work, 'replacement-well'))
+  renameSync(previous, well)
+  expect((await svc.overview()).canUndo).toBe(true)
+  expect(await svc.undo()).toMatchObject({ ok: true, hash: 'hd2', undoId: accepted.undoId })
+  expect(decision('hd2')).toBeUndefined()
+  expect(proposal('hd2')).toMatchObject({ answer: null, answered_at: null })
+  expect((await svc.overview()).canUndo).toBe(false)
 })
