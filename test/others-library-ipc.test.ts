@@ -124,3 +124,23 @@ it("still clears a stable Others' Library without removing the personal archive"
   expect(existsSync(join(others, 'registry'))).toBe(false)
   expect(readFileSync(marker, 'utf8')).toBe('unchanged')
 })
+
+it('refuses if a matching deck is replaced inside the stable approved library', async () => {
+  const { others, matching, kept, showMessageBox, invoke } = fixture()
+  vi.mocked(listDecks).mockResolvedValue([{ id: 'matching' }] as Awaited<ReturnType<typeof listDecks>>)
+  const saved = join(others, 'waiting-deck')
+  writeFileSync(join(matching, 'marker.txt'), 'the reviewed deck')
+  writeFileSync(join(kept, 'marker.txt'), 'the unrelated deck')
+  showMessageBox.mockImplementationOnce(async () => {
+    renameSync(matching, saved)
+    mkdirSync(matching)
+    writeFileSync(join(matching, 'marker.txt'), 'the replacement deck')
+    return { response: 1, checkboxChecked: false }
+  })
+
+  await expect(invoke('others:delete-matching', '', {})).resolves.toMatchObject({ ok: false, deleted: 0 })
+  expect(readFileSync(join(matching, 'marker.txt'), 'utf8')).toBe('the replacement deck')
+  expect(readFileSync(join(saved, 'marker.txt'), 'utf8')).toBe('the reviewed deck')
+  expect(readFileSync(join(kept, 'marker.txt'), 'utf8')).toBe('the unrelated deck')
+  expect(existsSync(join(others, 'registry'))).toBe(true)
+})
