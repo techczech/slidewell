@@ -179,14 +179,28 @@ function syncPath(path: string): void {
   }
 }
 
-function assertRecoveryAvailable(dest: string, id: string): void {
+function existingRecovery(dest: string, id: string): string[] {
   const root = dirname(dirname(dest))
-  const saved = ['images', 'videos'].some((kind) => {
+  return ['images', 'videos'].flatMap((kind) => {
     const dir = join(root, kind)
-    return existsSync(dir) && readdirSync(dir).some((name) => name.includes(`--${id}.recovered-`))
+    return existsSync(dir)
+      ? readdirSync(dir).filter((name) => name.includes(`--${id}.recovered-`)).map((name) => join(dir, name))
+      : []
   })
-  if (!saved) return
-  const key = join(root, id)
+}
+
+type PreviousCopy = { stat: BigIntStats; digest: string }
+
+async function verifySavedRecovery(dest: string, id: string, prefix: string, previous: PreviousCopy, files: string[]): Promise<void> {
+  const [saved, ...others] = files
+  const candidate = fileStat(saved)
+  // A refused publication may have kept these exact same bytes already.
+  if (!others.length && saved.startsWith(prefix) && candidate?.isFile() && candidate.size === previous.stat.size &&
+      await inspectCopy(saved, candidate) === previous.digest) {
+    syncPath(saved)
+    return
+  }
+  const key = join(dirname(dirname(dest)), id)
   if (!reportedRecoveryLimits.has(key)) {
     reportedRecoveryLimits.add(key)
     console.warn(`[well] Recovery copy already exists for ${basename(dest)}. The original and current well file were kept.`)
@@ -194,10 +208,45 @@ function assertRecoveryAvailable(dest: string, id: string): void {
   throw new Error('The well already holds a recovery copy for this ID.')
 }
 
+async function keepPrevious(dest: string, id: string, previous: PreviousCopy): Promise<void> {
+  const directory = dirname(dest)
+  const ext = extname(dest)
+  const prefix = join(directory, `${basename(dest, ext)}.recovered-`)
+  const existing = existingRecovery(dest, id)
+  if (existing.length) {
+    await verifySavedRecovery(dest, id, prefix, previous, existing)
+    syncPath(directory)
+    return
+  }
+
+  const stage = join(directory, `.slidewell-${randomUUID()}.tmp${ext}`)
+  activeWellTemps.add(stage)
+  try {
+    copyFileSync(dest, stage, constants.COPYFILE_EXCL | constants.COPYFILE_FICLONE)
+    const candidate = fileStat(stage)
+    if (!candidate || candidate.size !== previous.stat.size || await inspectCopy(stage, candidate) !== previous.digest) {
+      throw new Error('The recovery copy did not verify.')
+    }
+    syncPath(stage)
+    if (!sameFile(previous.stat, fileStat(dest))) throw new Error('The well destination changed during the write.')
+    const concurrent = existingRecovery(dest, id)
+    if (concurrent.length) {
+      await verifySavedRecovery(dest, id, prefix, previous, concurrent)
+    } else {
+      const date = nowIso().replace(/[:.]/g, '-')
+      renameSync(stage, `${prefix}${date}-${randomUUID()}${ext}`)
+    }
+    syncPath(directory)
+  } finally {
+    activeWellTemps.delete(stage)
+    rmSync(stage, { force: true })
+  }
+}
+
 async function publishWellFile(
   dest: string,
   write: (tmp: string) => void | boolean | Promise<boolean>,
-  verify?: { temp: (tmp: string) => Promise<void>; previous: BigIntStats | undefined; id: string }
+  verify?: { temp: (tmp: string) => Promise<void>; previous: PreviousCopy | undefined; id: string }
 ): Promise<void> {
   const directory = dirname(dest)
   const tmp = join(directory, `.slidewell-${randomUUID()}.tmp${extname(dest)}`)
@@ -207,13 +256,11 @@ async function publishWellFile(
     syncPath(tmp)
     if (verify) {
       await verify.temp(tmp)
-      if (!sameFile(verify.previous, fileStat(dest))) throw new Error('The well destination changed during the write.')
+      if (!sameFile(verify.previous?.stat, fileStat(dest))) throw new Error('The well destination changed during the write.')
       if (verify.previous) {
-        assertRecoveryAvailable(dest, verify.id)
-        const ext = extname(dest)
-        const date = nowIso().replace(/[:.]/g, '-')
-        const recovery = join(directory, `${basename(dest, ext)}.recovered-${date}-${randomUUID()}${ext}`)
-        renameSync(dest, recovery)
+        // Keep the verified previous bytes before replacing the active path.
+        await keepPrevious(dest, verify.id, verify.previous)
+        if (!sameFile(verify.previous.stat, fileStat(dest))) throw new Error('The well destination changed during the write.')
       }
     } else if (fileStat(dest)) {
       return // a concurrent import already published this sidecar or poster
@@ -241,6 +288,7 @@ async function storeCopy(
   const before = fileStat(dest)
   const id = digest.slice(0, 7)
   if (before && !before.isFile()) throw new Error('The well copy path is not a regular file.')
+  let previous: PreviousCopy | undefined
   if (before) {
     const existing = await inspectCopy(dest, before)
     if (before.size === size && existing === digest) {
@@ -250,11 +298,11 @@ async function storeCopy(
     }
     // A genuine collision under the existing short filename must not destroy another complete copy.
     if (existing.startsWith(id)) throw new Error('Two different well files have the same short ID.')
-    assertRecoveryAvailable(dest, id)
+    previous = { stat: before, digest: existing }
   }
 
   await publishWellFile(dest, write, {
-    previous: before,
+    previous,
     id,
     async temp(tmp) {
       const candidate = fileStat(tmp)
