@@ -9,7 +9,7 @@
  */
 import { join, relative, dirname, resolve, sep } from 'node:path'
 import { randomBytes } from 'node:crypto'
-import { closeSync, existsSync, linkSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, rmSync, writeSync } from 'node:fs'
+import { closeSync, existsSync, linkSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, renameSync, rmSync, writeSync } from 'node:fs'
 import { makeR2, r2KeyFor, type R2Settings, type R2Creds } from './r2'
 import { folderUnderRoots, makeableUnderRoots, plainWritePath } from './swarchive-guard'
 
@@ -65,7 +65,8 @@ function removeQuietly(path: string): void {
  * made. The bytes go to a new temporary file in that folder (exclusive create, a short random name independent of
  * destAbs, so a long file name stays within the name limit), every byte written, the folder re-checked (anything
  * may have changed during the download), and the file published by exclusive link. If a regular
- * file arrived while fetching, that local file stands. The stage is removed in either case.
+ * file arrived while fetching, that local file stands. On a filesystem without hard links,
+ * retain rename after a final check of the vacant destination. The stage is removed in either case.
  */
 export async function fetchFromR2(cfg: R2Settings, creds: R2Creds, key: string, destAbs: string, roots: string[]): Promise<boolean> {
   const dest = plainWritePath(destAbs)
@@ -93,8 +94,16 @@ export async function fetchFromR2(cfg: R2Settings, creds: R2Creds, key: string, 
       linkSync(tmp, dest)
       return true
     } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error
-      return lstatSync(dest, { throwIfNoEntry: false })?.isFile() === true && folderUnderRoots(dir, roots)
+      const code = (error as NodeJS.ErrnoException).code
+      const renameOnly = code === 'ENOTSUP' || code === 'EOPNOTSUPP' || code === 'ENOSYS' || code === 'EPERM'
+      if (code !== 'EEXIST' && !renameOnly) throw error
+      if (!folderUnderRoots(dir, roots)) return false
+      const local = lstatSync(dest, { throwIfNoEntry: false })
+      if (local) return local.isFile()
+      if (!renameOnly) return false
+      renameSync(tmp, dest)
+      tmp = null
+      return true
     }
   } catch {
     return false
