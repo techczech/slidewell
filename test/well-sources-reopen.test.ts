@@ -26,3 +26,19 @@ it('prepares source links when the well directory is replaced at the same path',
   expect(await rows(well)).toEqual([{ well_id: 'current', source_hash: 'second-source' }])
   expect(await rows(previous)).toEqual([{ well_id: 'existing', source_hash: 'first-source' }])
 })
+
+it('prepares a new source table when only well.db is replaced', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'slidewell-source-links-'))
+  fixtures.push(root)
+  const database = join(root, 'well.db')
+  const previous = join(root, 'previous.db')
+  await ensureWell(root)
+  await recordWellSource(root, 'existing', 'first-source')
+  renameSync(database, previous)
+
+  await ensureWell(root)
+  await recordWellSource(root, 'current', 'second-source')
+
+  expect(await query(database, 'SELECT well_id FROM well_sources')).toEqual([{ well_id: 'current' }])
+  expect(await query(previous, 'SELECT well_id FROM well_sources')).toEqual([{ well_id: 'existing' }])
+})
