@@ -244,8 +244,8 @@ async function scanTriageSourceNow(
   opts: ScanOptions
 ): Promise<ScanResult> {
   const skipped = { indexed: 0, total: 0, offline: 0, skipped: true } as const
-  const sourceCurrent = () => true
-  if (opts.canStart?.() === false || opts.isCurrent?.() === false) return skipped
+  const sourceCurrent = opts.canStart ?? (() => true)
+  if (!sourceCurrent() || opts.isCurrent?.() === false) return skipped
   if (!existsSync(sourceRoot)) return { indexed: 0, total: 0, offline: 0 }
   const excludeDir = opts.excludeDir ?? null
   const db = triageDb(wellRoot)
