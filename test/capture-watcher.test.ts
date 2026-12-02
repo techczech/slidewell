@@ -1,5 +1,6 @@
 import { EventEmitter } from 'node:events'
-import { mkdirSync, mkdtempSync, promises as fs, renameSync, rmSync, utimesSync, writeFileSync } from 'node:fs'
+import * as disk from 'node:fs'
+import { mkdirSync, mkdtempSync, promises as fs, renameSync, rmSync, statSync, truncateSync, utimesSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
@@ -7,7 +8,11 @@ import type { AppHandle } from '../src/main/app-handle'
 import { scanTriageSource } from '../src/main/triage'
 import type { CaptureFolderStatus, TriageItem } from '../src/preload'
 
-const { watch, ocrImage } = vi.hoisted(() => ({ watch: vi.fn(), ocrImage: vi.fn(async () => '') }))
+const { watch, ocrImage, download } = vi.hoisted(() => ({
+  watch: vi.fn(),
+  ocrImage: vi.fn(async () => ''),
+  download: vi.fn(async () => { throw new Error('Invented capture download refused') })
+}))
 const app = new EventEmitter()
 const handlers = new Map<string, Parameters<AppHandle>[1]>()
 vi.mock('electron', () => ({
@@ -21,7 +26,8 @@ vi.mock('../src/main/backlog-ipc', () => ({ registerBacklogIpc: () => undefined 
 vi.mock('../src/main/cleanshot-folder', () => ({ cleanShotNameTemplate: async () => null, cleanShotFolder: async () => null }))
 vi.mock('../src/main/online-only', async (load) => ({
   ...(await load<typeof import('../src/main/online-only')>()),
-  captureDownloadRoot: async (path: string) => path
+  captureDownloadRoot: async (path: string) => path,
+  downloadOnlineOnly: download
 }))
 vi.mock('../src/main/well', () => ({ ocrImage }))
 vi.mock('../src/main/triage', async (load) => {
@@ -59,7 +65,7 @@ function install(namedOnly = false, withHealthy = false) {
   const config = {
     captureSources: [{ path: source, namedOnly }, ...(withHealthy ? [{ path: healthy, namedOnly: false }] : [])]
   }
-  createCaptureSources({ readConfig: () => config, screenshotRootResolved: () => null }).install({
+  return createCaptureSources({ readConfig: () => config, screenshotRootResolved: () => null }).install({
     appHandle: (channel, handler) => void handlers.set(channel, handler),
     getMainWindow: () => window,
     fromMainWindow: (sender) => sender === event.sender,
@@ -138,6 +144,7 @@ describe('capture sources through the watcher, scanner and Triage IPC', () => {
     scan.mockClear()
     send.mockClear()
     ocrImage.mockClear()
+    download.mockClear()
     handles.clear()
     handlers.clear()
     vi.mocked(window.isVisible).mockReturnValue(true)
@@ -173,12 +180,13 @@ describe('capture sources through the watcher, scanner and Triage IPC', () => {
     expect(send.mock.calls.filter(([channel]) => channel === 'triage:changed')).toEqual([['triage:changed']])
   })
 
-  it('reproduces a queued watcher scan opening a capture after its source is removed', async () => {
+  it('skips a queued watcher scan before walking a removed source or opening its capture', async () => {
     install(false, true)
     const original = latest(source)
     writeCapture('queued.png')
     const capture = join(source, 'queued.png')
     const open = vi.spyOn(fs, 'open')
+    const walk = vi.spyOn(disk, 'readdirSync')
 
     const result = await queueBehindHealthyScan('queued.png', async () => {
       expect(open.mock.calls.map(([path]) => path)).not.toContain(capture)
@@ -188,9 +196,43 @@ describe('capture sources through the watcher, scanner and Triage IPC', () => {
       expect(original.close).toHaveBeenCalledOnce()
     })
 
-    expect(result).toMatchObject({ indexed: 1, total: 1 })
-    expect(open.mock.calls.map(([path]) => path)).toContain(capture)
-    expect(await rows()).toEqual([[healthy, 'blocker.png'], [source, 'queued.png']])
+    expect(result).toEqual({ indexed: 0, total: 0, offline: 0, skipped: true })
+    expect(walk.mock.calls.map(([path]) => path)).not.toContain(source)
+    expect(open.mock.calls.map(([path]) => path)).not.toContain(capture)
+    expect(await rows()).toEqual([[healthy, 'blocker.png']])
+  })
+
+  it('skips a queued watcher scan before reading or downloading from a replacement at the same path', async () => {
+    const controller = install(false, true)
+    const original = latest(source)
+    const unchanged = latest(healthy)
+    const walk = vi.spyOn(disk, 'readdirSync')
+    const open = vi.spyOn(fs, 'open')
+    const replacement = join(source, 'replacement.png')
+    const placeholder = join(source, 'offline.png')
+    writeCapture('queued.png')
+
+    const result = await queueBehindHealthyScan('queued.png', async () => {
+      expect(scan.mock.calls.at(-1)?.[4]).toMatchObject({ namedOnly: false, downloadRoot: source, onlyChanged: false })
+      renameSync(source, join(scratch, 'former-folder'))
+      mkdirSync(source)
+      writeCapture('replacement.png')
+      writeFileSync(placeholder, '')
+      truncateSync(placeholder, 16384)
+      expect(statSync(placeholder).blocks).toBe(0)
+      controller.refreshWatchers()
+      expect(folderStatus()).toBe(true)
+      expect(original.close).toHaveBeenCalledOnce()
+      expect(latest(source)).not.toBe(original)
+      expect(handles.get(healthy)).toEqual([unchanged])
+      expect(unchanged.close).not.toHaveBeenCalled()
+    })
+
+    expect(result).toEqual({ indexed: 0, total: 0, offline: 0, skipped: true })
+    expect(walk.mock.calls.map(([path]) => path)).not.toContain(source)
+    expect(open.mock.calls.map(([path]) => path)).not.toContain(replacement)
+    expect(download).not.toHaveBeenCalled()
+    expect(await rows()).toEqual([[healthy, 'blocker.png']])
   })
 
   it('recovers a silent screenshot after it settles and skips a subsequent unchanged listing', async () => {
