@@ -32,6 +32,9 @@ jobs:
       - name: Check the system SQLite CLI
         id: sqlite
         run: /usr/bin/sqlite3 --version
+      - name: Inject a temporary renderer type error
+        run: |
+          printf 'export const slidewellHostedProbe: string = 1\n' > src/renderer/src/hosted-typecheck-probe.ts
       - name: Typecheck main, preload and renderer
         run: npm run typecheck
       - name: Run unit tests
