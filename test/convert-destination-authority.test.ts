@@ -22,7 +22,7 @@ afterEach(() => {
   vi.resetAllMocks()
 })
 
-function fixture() {
+function fixture(replaceDuringExtraction = false) {
   const root = mkdtempSync(join(tmpdir(), 'sw-convert-authority-'))
   fixtures.push(root)
   const out = join(root, 'deck')
@@ -39,6 +39,7 @@ function fixture() {
     const deck = join(step.args.at(-1)!, 'generated')
     mkdirSync(deck, { recursive: true })
     writeFileSync(join(deck, 'presentation.json'), JSON.stringify({ metadata: { title: 'Generated slides' } }))
+    if (replaceDuringExtraction) replace()
     return 0
   })
   showMessageBox.mockResolvedValue({ response: 1 })
@@ -67,4 +68,24 @@ it('preserves both folders when Convert confirmation is for a different director
   expect(readdirSync(out)).toEqual([marker])
   expect(extract).not.toHaveBeenCalled()
   expect(showItemInFolder).not.toHaveBeenCalled()
+})
+
+it('checks the destination after extraction before emitting an Outline', async () => {
+  const { out, old, marker, run } = fixture(true)
+
+  await expect(run()).resolves.toMatchObject({ ok: false })
+  expect(extract).toHaveBeenCalledTimes(1)
+  expect(readFileSync(join(out, marker), 'utf8')).toBe('the replacement directory outline')
+  expect(readFileSync(join(old, marker), 'utf8')).toBe('the already saved outline')
+  expect(readdirSync(out)).toEqual([marker])
+  expect(showItemInFolder).not.toHaveBeenCalled()
+})
+
+it('writes the Outline to the same confirmed destination in the ordinary case', async () => {
+  const { out, marker, run } = fixture()
+
+  await expect(run()).resolves.toMatchObject({ ok: true, outDir: out })
+  expect(readFileSync(join(out, marker), 'utf8')).toContain('Generated slides')
+  expect(readFileSync(join(out, 'deck-abstract.md'), 'utf8')).toContain('origin: external')
+  expect(showItemInFolder).toHaveBeenCalledExactlyOnceWith(join(out, marker))
 })
