@@ -137,3 +137,13 @@ describe('fetchFromR2 writes the cache file without following a link planted dur
     expect(readFileSync(dest)).toEqual(Buffer.alloc(32, 3))
   })
 })
+
+it('uses a local file that arrives while a cache miss is still downloading', async () => {
+  const root = scratch()
+  const dest = join(root, 'local.png')
+  const newer = Buffer.from('a generated local file saved while fetching')
+  stubDownload(Buffer.from('generated earlier remote data'), () => writeFileSync(dest, newer))
+  expect(await fetchFromR2(cfg, creds, 'slidewell/well/local.png', dest, [root])).toBe(true)
+  expect(readFileSync(dest)).toEqual(newer)
+  expect(readdirSync(root)).toEqual(['local.png'])
+})
