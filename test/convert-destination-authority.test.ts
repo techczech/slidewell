@@ -10,6 +10,21 @@ const { showMessageBox, showItemInFolder, extract } = vi.hoisted(() => ({
   showItemInFolder: vi.fn(),
   extract: vi.fn()
 }))
+const faults = vi.hoisted(() => ({ partialOutline: false }))
+vi.mock('node:fs', async (loadOriginal) => {
+  const fs = await loadOriginal<typeof import('node:fs')>()
+  return {
+    ...fs,
+    writeFileSync: (...args: Parameters<typeof fs.writeFileSync>) => {
+      const [file, data, options] = args
+      if (faults.partialOutline && typeof data === 'string' && data.includes('\n# Generated slides')) {
+        fs.writeFileSync(file, data.slice(0, 8), options)
+        throw Object.assign(new Error('injected partial output'), { code: 'ENOSPC' })
+      }
+      return fs.writeFileSync(...args)
+    }
+  }
+})
 vi.mock('electron', () => ({ dialog: { showMessageBox }, shell: { showItemInFolder } }))
 vi.mock('../src/main/ingest', () => ({ runPythonStep: extract }))
 vi.mock('../src/main/archive', () => ({ sqlite3Binary: () => '/usr/bin/sqlite3' }))
@@ -19,6 +34,7 @@ const { install } = await import('../src/main/archive-streams-ipc')
 const fixtures: string[] = []
 afterEach(() => {
   for (const dir of fixtures.splice(0)) rmSync(dir, { recursive: true, force: true })
+  faults.partialOutline = false
   vi.resetAllMocks()
 })
 
@@ -122,4 +138,14 @@ it('creates an absent output under its unchanged parent', async () => {
   await expect(run(target)).resolves.toMatchObject({ ok: true, outDir: target })
   expect(readFileSync(join(target, 'new-deck-outline.md'), 'utf8')).toContain('Generated slides')
   expect(showMessageBox).not.toHaveBeenCalled()
+})
+
+it('preserves an existing Outline when writing the new output fails partway through', async () => {
+  const { out, marker, run } = fixture()
+  faults.partialOutline = true
+
+  await expect(run()).resolves.toMatchObject({ ok: false, error: 'injected partial output' })
+  expect(readFileSync(join(out, marker), 'utf8')).toBe('the already saved outline')
+  expect(existsSync(join(out, 'deck-abstract.md'))).toBe(false)
+  expect(showItemInFolder).not.toHaveBeenCalled()
 })
