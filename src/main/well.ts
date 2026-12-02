@@ -10,7 +10,7 @@
 import { execFile } from 'node:child_process'
 import { createHash, randomUUID } from 'node:crypto'
 import {
-  closeSync, constants, copyFileSync, createReadStream, existsSync, fsyncSync, lstatSync, mkdirSync, openSync,
+  closeSync, constants, copyFileSync, createReadStream, existsSync, fsyncSync, lstatSync, mkdirSync, openSync, promises as fsp,
   readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync, type BigIntStats
 } from 'node:fs'
 import { join, dirname, extname, basename } from 'node:path'
@@ -139,13 +139,16 @@ async function upsert(
 ): Promise<void> {
   const values = [rec.id, rec.slug, rec.ext, rec.relPath, rec.storeRoot,
     rec.source, rec.tags, rec.notes, rec.ocr, nowIso()].map(sqlString)
-  await runScript(wellDb(root), `
+  // Resolve directory aliases such as macOS's /var while keeping the database file under -nofollow.
+  const db = wellDb(root)
+  const directory = await fsp.realpath(dirname(db))
+  await runScript(join(directory, basename(db)), `
     BEGIN IMMEDIATE;
     DELETE FROM well_fts WHERE id = ${sqlString(rec.id)};
     INSERT INTO well_fts (id, slug, ext, rel_path, root, source, tags, notes, ocr_text, added_at)
       VALUES (${values.join(', ')});
     COMMIT;
-  `)
+  `, 8_000)
 }
 
 type Ingested = {
