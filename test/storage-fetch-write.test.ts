@@ -184,3 +184,26 @@ it('refuses a cache fetch if its destination folder is replaced at the same path
   expect(readFileSync(join(folder, 'new.txt'), 'utf8')).toBe('generated replacement folder')
   expect(readFileSync(join(previous, 'old.txt'), 'utf8')).toBe('generated previous folder')
 })
+
+it('ties a new nested cache folder to the authorised ancestor', async () => {
+  const root = scratch()
+  const ancestor = join(root, 'generated-parent')
+  const previous = join(root, 'previous-parent')
+  const leaf = join(ancestor, 'year', 'month')
+  const dest = join(leaf, 'generated.png')
+  mkdirSync(ancestor)
+  writeFileSync(join(ancestor, 'earlier.txt'), 'verified ancestor')
+  stubDownload(Buffer.from('generated body'), () => {
+    renameSync(ancestor, previous)
+    mkdirSync(ancestor)
+    writeFileSync(join(ancestor, 'replacement.txt'), 'new ancestor')
+  })
+  expect(await fetchFromR2(cfg, creds, 'slidewell/well/year/month/generated.png', dest, [root])).toBe(false)
+  expect(readdirSync(ancestor)).toEqual(['replacement.txt'])
+  expect(readFileSync(join(previous, 'earlier.txt'), 'utf8')).toBe('verified ancestor')
+
+  stubDownload(Buffer.from('generated retry'))
+  expect(await fetchFromR2(cfg, creds, 'slidewell/well/year/month/generated.png', dest, [root])).toBe(true)
+  expect(readFileSync(dest, 'utf8')).toBe('generated retry')
+  expect(readdirSync(leaf)).toEqual(['generated.png'])
+})
