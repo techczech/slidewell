@@ -2,7 +2,7 @@
 // the real Desktop, CleanShot history or watched folder.
 import { describe, it, expect, beforeEach, afterAll } from 'vitest'
 import { createHash } from 'node:crypto'
-import { appendFileSync, realpathSync, chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs'
+import { appendFileSync, realpathSync, chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs'
 import { promises as fsp } from 'node:fs'
 import { execFileSync } from 'node:child_process'
 import { homedir } from 'node:os'
@@ -493,6 +493,24 @@ describe('backlog import (copy only) on scratch folders', () => {
       const toHome = join(root, 'alias-home')
       symlinkSync(root, toHome)
       expect(await dryRun({ ...env, watchedFolder: join(toHome, 'Desktop') })).toMatchObject({ ok: false, reason: 'watched-folder-overlaps' })
+    })
+
+    it('refuses the reviewed plan if another watched folder now has the same path', async () => {
+      const plan = await dryRun(env)
+      const original = join(root, 'Prior watched folder')
+      renameSync(W(), original)
+      mkdirSync(W())
+      const before = tree(env.desktopDir)
+
+      const result = await runImport(plan, env)
+      expect(result).toMatchObject({ ok: false, copied: 0, reused: 0 })
+      expect(result.errors).toContain('the watched folder changed since the plan was shown; review again')
+      expect(readdirSync(W())).toEqual([])
+      expect(readdirSync(original)).toEqual([])
+      expect(tree(env.desktopDir)).toEqual(before)
+
+      expect(await runImport(await dryRun(env), env)).toMatchObject({ ok: true, copied: 4 })
+      expect(readdirSync(original)).toEqual([])
     })
 
     it('a run refuses when the watched folder now resolves elsewhere than in the plan', async () => {
