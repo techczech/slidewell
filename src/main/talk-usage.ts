@@ -12,11 +12,11 @@
  *   slide          1-based slide number as TalkWeaver numbers slides, or 0 when it is not certain
  *   scanned_at     ISO time of the scan that wrote the row
  * talk_usage_meta: key/value rows saying what the snapshot describes: vault_root (real path of the
- *   vault scanned), scanned_at, talks, refs.
+ *   vault scanned), vault_identity (checked directory device and inode), scanned_at, talks, refs.
  * A scan replaces both in ONE transaction, and only after the whole vault was read: a failed or
  * superseded scan leaves the previous snapshot untouched.
  */
-import { existsSync, lstatSync, readdirSync, readFileSync, realpathSync, statSync } from 'node:fs'
+import { lstatSync, readdirSync, readFileSync, realpathSync, statSync } from 'node:fs'
 import { join, basename, sep } from 'node:path'
 import { query, runScript, sqlString as q } from './sqlite'
 import { extractTalkRefs } from './talk-refs'
@@ -25,15 +25,14 @@ import type { TalkUse } from '../preload/index'
 export type { TalkUse }
 export type UsageMap = Map<string, TalkUse[]>
 export interface ScanSummary { talks: number; references: number; images: number }
-type BlockedRead = { vault: string } & ({ folders: readonly string[] } | { outline: string })
+type BlockedRead = { folders: readonly string[] } | { outline: string }
 type InputIdentity = { path: string; stamp: string }
 interface PreparedWrite {
-  vault: string
   inputs: InputIdentity[] | null
   rows: Array<[string, string, string, number]>
   summary: ScanSummary
 }
-export interface PoolCheckState {
+export interface PoolCheckState extends CheckedVault {
   poolKey: string
   blocked?: BlockedRead
   write?: PreparedWrite
@@ -44,26 +43,33 @@ export type ScanOutcome =
   | { status: 'unchanged' }
   | { status: 'kept'; reason: KeptReason; detail?: string; poolState?: PoolCheckState }
 
-function dbPath(root: string): string {
-  return join(root, 'well.db')
-}
-
 const real = (p: string): string | null => {
   try { return realpathSync(p) } catch { return null }
 }
-function resolveVault(root: string): { path: string; identity: string } | null {
+export interface CheckedVault { vault: string; vaultIdentity: string }
+
+export function resolveVault(root: string): CheckedVault | null {
   const vault = real(root)
   if (!vault) return null
   try {
     const st = statSync(vault, { bigint: true })
-    return st.isDirectory() ? { path: vault, identity: `${st.dev}:${st.ino}` } : null
+    return st.isDirectory() ? { vault, vaultIdentity: `${st.dev}:${st.ino}` } : null
   } catch { return null }
+}
+export function sameVault(current: CheckedVault | null | undefined, expected: CheckedVault): boolean {
+  return current?.vault === expected.vault && current.vaultIdentity === expected.vaultIdentity
 }
 const inside = (child: string, parent: string): boolean => child === parent || child.startsWith(parent.endsWith(sep) ? parent : parent + sep)
 
+type CheckedWellDb = CheckedVault & { ok: true; file: string; fileIdentity: string | null }
 export type WellDbCheck =
-  | { ok: true; file: string; fileIdentity: string | null; vault: string; vaultIdentity: string }
+  | CheckedWellDb
   | { ok: false; reason: string; vaultUnavailable?: true }
+
+export function sameWellDb(current: WellDbCheck, expected: CheckedWellDb): boolean {
+  return current.ok && sameVault(current, expected) &&
+    current.file === expected.file && current.fileIdentity === expected.fileIdentity
+}
 
 /**
  * The one containment check for every writable open of well.db on the talk-usage path. Returns the
@@ -78,7 +84,7 @@ export function checkWellDb(wellRoot: string, vaultRoot: string): WellDbCheck {
   if (!v) return { ok: false, reason: 'the vault folder could not be resolved', vaultUnavailable: true }
   const w = real(wellRoot)
   if (!w) return { ok: false, reason: 'the well folder could not be resolved' }
-  if (inside(w, v.path)) return { ok: false, reason: 'the well folder is inside the vault' }
+  if (inside(w, v.vault)) return { ok: false, reason: 'the well folder is inside the vault' }
   const file = join(w, 'well.db')
   let fileIdentity: string | null = null
   try {
@@ -90,14 +96,12 @@ export function checkWellDb(wellRoot: string, vaultRoot: string): WellDbCheck {
   } catch (e) {
     if ((e as NodeJS.ErrnoException).code !== 'ENOENT') return { ok: false, reason: 'well.db could not be checked' }
   }
-  return { ok: true, file, fileIdentity, vault: v.path, vaultIdentity: v.identity }
+  return { ...v, ok: true, file, fileIdentity }
 }
 
-// Contract for every reader of these tables (SlideWell's loadUsage, and TalkWeaver later): the rows
-// are valid ONLY for the vault named by talk_usage_meta.vault_root. A reader must compare that value
-// with the real path (symlinks resolved) of the vault it is showing, and ignore all rows when they
-// differ. A scan for a vault that has since been switched away from can still commit (it may have
-// been waiting on a lock); the tag is what keeps its snapshot from being shown for another vault.
+// Readers require both the canonical path and directory identity in talk_usage_meta. An in-flight
+// SQLite write can still commit after a vault switch, so the binding describes the scanned vault,
+// even when the configured path now names a different one.
 const SCHEMA = `CREATE TABLE IF NOT EXISTS talk_image_use (
   image_id TEXT NOT NULL, talk_rel_path TEXT NOT NULL, talk_title TEXT NOT NULL,
   slide INTEGER NOT NULL DEFAULT 0, scanned_at TEXT NOT NULL,
@@ -181,9 +185,9 @@ function outlineStillUnreadable(vault: string, rel: string): boolean {
   }
 }
 
-function blockedRead(poolKey: string, blocked: BlockedRead): ScanOutcome {
+function blockedRead(state: PoolCheckState, blocked: BlockedRead): ScanOutcome {
   const detail = 'folders' in blocked ? 'a folder in the vault could not be read' : 'a talk could not be read'
-  return { status: 'kept', reason: 'read-failed', detail, poolState: { poolKey, blocked } }
+  return { status: 'kept', reason: 'read-failed', detail, poolState: { ...state, blocked } }
 }
 
 /** The ids in the vault's pool, or null when the pool exists but could not be read. */
@@ -220,7 +224,8 @@ function inputStamp(path: string): string | null {
 
 /**
  * Read every talk and replace the usage snapshot in one transaction. Read-only on the vault.
- * A recovery check skips an unchanged published pool. After a read failure, it probes only
+ * Check that the database is available before walking. A recovery check skips an unchanged
+ * published pool. After a read failure, it probes only
  * the blocked folders or outline before doing a fresh walk.
  * `isCurrent` lets the caller drop a result whose vault is no longer the current one; it is asked
  * again immediately before the write.
@@ -228,21 +233,27 @@ function inputStamp(path: string): string | null {
 export async function scanTalkUsage(
   root: string, vaultRoot: string, isCurrent: () => boolean = () => true, knownPool?: PoolCheckState
 ): Promise<ScanOutcome> {
-  const vault = resolveVault(vaultRoot)?.path
-  if (!vault) return { status: 'kept', reason: 'vault-unavailable' }
+  const checked = checkWellDb(root, vaultRoot)
+  if (!checked.ok) {
+    if (checked.vaultUnavailable) return { status: 'kept', reason: 'vault-unavailable' }
+    return { status: 'kept', reason: 'db-refused', detail: checked.reason }
+  }
+  const { vault, vaultIdentity } = checked
   const pool = readPool(vault)
   if (!pool) return { status: 'kept', reason: 'read-failed', detail: 'the image pool could not be read' }
   const poolKey = [...pool].sort().join(',')
-  const blocked = knownPool?.blocked
-  if (blocked?.vault === vault) {
+  const state = { vault, vaultIdentity, poolKey }
+  const previous = sameVault(knownPool, checked) ? knownPool : undefined
+  const blocked = previous?.blocked
+  if (blocked) {
     const stillBlocked = 'folders' in blocked
       ? blocked.folders.every((rel) => folderStillUnreadable(vault, rel))
       : outlineStillUnreadable(vault, blocked.outline)
-    if (stillBlocked) return poolKey === knownPool?.poolKey ? { status: 'unchanged' } : blockedRead(poolKey, blocked)
+    if (stillBlocked) return poolKey === previous?.poolKey ? { status: 'unchanged' } : blockedRead(state, blocked)
   }
-  const pendingWrite = knownPool?.write
-  if (!blocked && !pendingWrite && poolKey === knownPool?.poolKey) return { status: 'unchanged' }
-  let prepared = pendingWrite?.vault === vault && poolKey === knownPool?.poolKey &&
+  const pendingWrite = previous?.write
+  if (!blocked && !pendingWrite && poolKey === previous?.poolKey) return { status: 'unchanged' }
+  let prepared = pendingWrite && poolKey === previous?.poolKey &&
     pendingWrite.inputs?.every(({ path, stamp }) => inputStamp(path) === stamp) ? pendingWrite : undefined
   if (!prepared) {
     let inputs: InputIdentity[] | null = []
@@ -255,20 +266,20 @@ export async function scanTalkUsage(
       else inputs.push({ path, stamp })
     }
     const found = findTalkFiles(vault, remember)
-    if (!found.ok) return blockedRead(poolKey, { vault, folders: found.unreadableFolders })
+    if (!found.ok) return blockedRead(state, { folders: found.unreadableFolders })
     const rows: PreparedWrite['rows'] = []
     const images = new Set<string>()
     for (const rel of found.files) {
       const path = join(vault, rel)
       remember(path)
       let text: string
-      try { text = readFileSync(path, 'utf8') } catch { return blockedRead(poolKey, { vault, outline: rel }) }
+      try { text = readFileSync(path, 'utf8') } catch { return blockedRead(state, { outline: rel }) }
       // a talk's own assets/ copy counts as the pool image, but only when that image is in the pool
       const { title, refs } = extractTalkRefs(text, { pool })
       const t = title || basename(rel).replace(/-outline\.md$/i, '').replace(/-/g, ' ')
       for (const r of refs) { rows.push([r.id, rel, t, r.slide]); images.add(r.id) }
     }
-    prepared = { vault, inputs, rows, summary: { talks: found.files.length, references: rows.length, images: images.size } }
+    prepared = { inputs, rows, summary: { talks: found.files.length, references: rows.length, images: images.size } }
   }
   const { rows, summary } = prepared
   const now = new Date().toISOString()
@@ -279,27 +290,38 @@ export async function scanTalkUsage(
     const batch = rows.slice(i, i + 200).map((r) => `(${q(r[0])}, ${q(r[1])}, ${q(r[2])}, ${r[3]}, ${q(now)})`)
     stmts.push(`INSERT OR IGNORE INTO talk_image_use (image_id, talk_rel_path, talk_title, slide, scanned_at) VALUES ${batch.join(', ')};`)
   }
-  const meta: Array<[string, string]> = [['vault_root', vault], ['scanned_at', now], ['talks', String(summary.talks)], ['refs', String(rows.length)]]
+  const meta: Array<[string, string]> = [
+    ['vault_root', vault], ['vault_identity', vaultIdentity], ['scanned_at', now],
+    ['talks', String(summary.talks)], ['refs', String(rows.length)]
+  ]
   stmts.push(`INSERT INTO talk_usage_meta (key, value) VALUES ${meta.map(([k, v]) => `(${q(k)}, ${q(v)})`).join(', ')};`, 'COMMIT;')
   // checked last, with nothing awaited between these checks and the write
-  if (!isCurrent() || real(vaultRoot) !== vault) return { status: 'kept', reason: 'superseded' }
-  const db = checkWellDb(root, vault)
+  if (!isCurrent()) return { status: 'kept', reason: 'superseded' }
+  const db = checkWellDb(root, vaultRoot)
+  if (!db.ok && db.vaultUnavailable) return { status: 'kept', reason: 'superseded' }
   if (!db.ok) return { status: 'kept', reason: 'db-refused', detail: db.reason }
+  if (!sameVault(db, checked)) return { status: 'kept', reason: 'superseded' }
+  let writeFailure: string | undefined
   try {
     // one sqlite3 process, one connection, one transaction: readers see the old or the new snapshot, never a mix
     await runScript(db.file, stmts.join('\n'), 60000)
   } catch (e) {
+    writeFailure = e instanceof Error ? e.message : String(e)
+  }
+  if (!isCurrent() || !sameVault(resolveVault(vaultRoot), checked)) return { status: 'kept', reason: 'superseded' }
+  if (writeFailure !== undefined) {
     return {
-      status: 'kept', reason: 'write-failed', detail: e instanceof Error ? e.message : String(e),
-      ...(prepared.inputs && { poolState: { poolKey, write: prepared } })
+      status: 'kept', reason: 'write-failed', detail: writeFailure,
+      ...(prepared.inputs && { poolState: { ...state, write: prepared } })
     }
   }
-  if (real(vaultRoot) !== vault) return { status: 'kept', reason: 'superseded' }
   return { status: 'ok', poolKey, summary }
 }
 
+type UsageRow = { image_id: string; talk_rel_path: string; talk_title: string; slide: number | string | null }
+
 /** Group table rows by image; one entry per talk (its earliest slide), talks in title order. */
-export function groupUsage(rows: Array<{ image_id: string; talk_rel_path: string; talk_title: string; slide: number | string | null }>): UsageMap {
+export function groupUsage(rows: UsageRow[]): UsageMap {
   const out: UsageMap = new Map()
   for (const r of rows) {
     const n = r.slide === null || r.slide === undefined ? 0 : Number(r.slide)
@@ -314,18 +336,19 @@ export function groupUsage(rows: Array<{ image_id: string; talk_rel_path: string
   return out
 }
 
-/** The stored snapshot, but only when its vault_root tag is `vaultRoot`'s real path (otherwise empty; see the reader contract at SCHEMA). */
+/** Read rows bound to the checked vault. Path-only snapshots become eligible after a rescan. */
 export async function loadUsage(root: string, vaultRoot: string | null): Promise<UsageMap> {
-  if (!existsSync(dbPath(root)) || !vaultRoot) return new Map()
-  const v = real(vaultRoot)
-  if (!v) return new Map()
+  if (!vaultRoot) return new Map()
+  const db = checkWellDb(root, vaultRoot)
+  if (!db.ok || db.fileIdentity === null) return new Map()
   try {
-    // one statement, so the tag check and the rows come from the same committed snapshot
-    return groupUsage(await query(
-      dbPath(root),
-      "SELECT image_id, talk_rel_path, talk_title, slide FROM talk_image_use WHERE (SELECT value FROM talk_usage_meta WHERE key = 'vault_root') = ?",
-      [v]
-    ))
+    // Read the binding and the rows from the same committed SQLite snapshot.
+    const rows = await query<UsageRow>(db.file, `
+      SELECT image_id, talk_rel_path, talk_title, slide FROM talk_image_use
+      WHERE (SELECT value FROM talk_usage_meta WHERE key = 'vault_root') = ?
+        AND (SELECT value FROM talk_usage_meta WHERE key = 'vault_identity') = ?`,
+      [db.vault, db.vaultIdentity])
+    return sameWellDb(checkWellDb(root, vaultRoot), db) ? groupUsage(rows) : new Map()
   } catch {
     return new Map() // tables not created yet
   }

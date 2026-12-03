@@ -1,5 +1,5 @@
 import { describe, it, expect, afterAll, vi } from 'vitest'
-import { chmodSync, mkdtempSync, mkdirSync, rmSync, realpathSync, symlinkSync, cpSync, existsSync, renameSync, writeFileSync } from 'node:fs'
+import { chmodSync, mkdtempSync, mkdirSync, rmSync, realpathSync, symlinkSync, cpSync, existsSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { createTalkUsageService, type TalkUsageDeps, type TalkUsageService } from '../src/main/talk-usage-service'
 import { EventEmitter } from 'node:events'
@@ -70,6 +70,68 @@ function harness(over: Partial<TalkUsageDeps> = {}) {
 }
 
 describe('talk usage service: one queue for switches and scans', () => {
+  it.each([false, true])('only reuses the same vault’s saved map before the first scan on reopen (vault replaced: %s)', async (replaceVault) => {
+    const vault = fresh('restart-vault')
+    const well = fresh('restart-well')
+    const id = 'aaaaaaa'
+    const outline = 'sample-outline.md'
+    const before = { title: 'First invented talk', relPath: outline, slide: 1 }
+    const after = { ...before, title: 'Second invented talk' }
+    const writeVault = (title: string): void => {
+      mkdirSync(join(vault, '_assets'), { recursive: true })
+      writeFileSync(join(vault, '_assets', `img-${id}.png`), 'invented')
+      writeFileSync(join(vault, outline), `---\ntitle: ${title}\nauto_title_slide: false\n---\n\n### One\n![](assets/img-${id}.png)\n`)
+    }
+    const deps = {
+      wellRoot: () => well,
+      vaultRoot: () => vault,
+      watch: () => ({ close: () => undefined }),
+      notify: () => undefined
+    }
+    writeVault(before.title)
+    const first = createTalkUsageService(deps)
+    try {
+      await first.sync()
+      await first.idle()
+      expect(first.usage().get(id)).toEqual([before])
+      expect((await loadUsage(well, vault)).get(id)).toEqual([before])
+    } finally {
+      first.close()
+    }
+
+    if (replaceVault) {
+      renameSync(vault, vault + '-first')
+      writeVault(after.title)
+    }
+    const started = gate()
+    const resume = gate()
+    const publications: UsageMap[] = []
+    const reopened = createTalkUsageService({
+      ...deps,
+      notify: () => { publications.push(reopened.usage()) },
+      scan: async (...args) => {
+        started.open()
+        await resume.wait
+        return scanTalkUsage(...args)
+      }
+    })
+    try {
+      await reopened.sync()
+      await started.wait
+      // The new scan cannot have affected either the notification or the map at this point.
+      expect(publications).toHaveLength(1)
+      expect(publications[0].get(id)).toEqual(replaceVault ? undefined : [before])
+      expect(reopened.usage()).toBe(publications[0])
+      resume.open()
+      await reopened.idle()
+      expect(reopened.usage().get(id)).toEqual([replaceVault ? after : before])
+    } finally {
+      resume.open()
+      await reopened.idle()
+      reopened.close()
+    }
+  })
+
   it('starts exactly one watcher and publishes real usage when the configured vault arrives after startup', async () => {
     vi.useFakeTimers()
     const vault = join(fresh('mount'), 'vault')
@@ -636,6 +698,86 @@ describe('vault pool recovery through Used in talks search', () => {
 
   const titled = (title: string): string =>
     `---\ntitle: ${title}\nauto_title_slide: false\n---\n\n### One\n![](assets/img-aaaaaaa.png)\n`
+
+  it('probes a refused active database before walking and refreshes the same vault on recovery', async () => {
+    vi.useFakeTimers()
+    const f = await fixture()
+    const checkOnFocus = f.svc.startRecovery((check) => {
+      f.focus.on('focus', check)
+      return () => { f.focus.off('focus', check) }
+    })
+    try {
+      f.add()
+      await f.svc.refresh()
+      const kept = f.svc.usage()
+      expect(kept.get(id)).toEqual([use])
+      const db = join(f.well, 'well.db')
+      const saved = join(f.well, 'saved.db')
+      const target = join(f.vault, 'refused.db')
+      const savedBytes = readFileSync(db)
+      renameSync(db, saved)
+      symlinkSync(target, db)
+      writeFileSync(f.outline, titled('After database recovery'))
+      // A pool change makes the first minute check discover the refusal on the old path.
+      writeFileSync(join(dirname(f.poolImage), 'img-bbbbbbb.png'), image)
+      f.notes.mockClear()
+      read.mockClear()
+      list.mockClear()
+      await nextMinute(f.svc)
+      await nextMinute(f.svc)
+      expect(f.notes).toHaveBeenCalledExactlyOnceWith({ ok: false, reason: 'db-refused' })
+      expect(f.log).toHaveBeenCalledExactlyOnceWith(expect.stringContaining('well.db is a symbolic link'))
+      expect(list.mock.calls.filter(([path]) => path === f.vault)).toHaveLength(0)
+      expect(read.mock.calls.filter(([path]) => path === f.outline)).toHaveLength(0)
+      expect(f.svc.usage()).toBe(kept)
+      expect(existsSync(target)).toBe(false)
+      expect(readFileSync(saved)).toEqual(savedBytes)
+
+      renameSync(db, join(f.well, 'parked-link'))
+      renameSync(saved, db)
+      f.focus.emit('focus')
+      await f.svc.idle()
+      expect(f.svc.usage().get(id)).toEqual([{ ...use, title: 'After database recovery' }])
+      expect((await loadUsage(f.well, f.vault)).get(id)).toEqual([{ ...use, title: 'After database recovery' }])
+      expect(f.log).toHaveBeenLastCalledWith('talk usage recovered')
+
+      writeFileSync(f.outline, titled('Explicit refresh'))
+      await f.svc.refresh()
+      expect(f.svc.usage().get(id)).toEqual([{ ...use, title: 'Explicit refresh' }])
+    } finally {
+      checkOnFocus()
+      f.svc.close()
+      vi.useRealTimers()
+    }
+  })
+
+  it('discards the result of a write overtaken by a same-path vault replacement', async () => {
+    const f = await fixture()
+    try {
+      f.add()
+      await f.svc.refresh()
+      expect(f.svc.usage().get(id)).toEqual([use])
+      writeFileSync(f.outline, titled('Superseded scan'))
+      const publications: Array<string | undefined> = []
+      f.notes.mockImplementation(() => { publications.push(f.svc.usage().get(id)?.[0]?.title) })
+      usageScript.mockImplementationOnce(() => {
+        // Rows for the old vault are prepared and about to reach SQLite.
+        renameSync(f.vault, f.vault + '-previous')
+        mkdirSync(f.vault)
+        symlinkSync(dirname(f.poolImage), join(f.vault, '_assets'))
+        writeFileSync(f.outline, titled('Replacement talk'))
+        return undefined
+      })
+
+      await f.svc.refresh()
+      await f.svc.idle()
+      expect(publications).toEqual([undefined, 'Replacement talk'])
+      expect((await loadUsage(f.well, f.vault)).get(id)).toEqual([{ ...use, title: 'Replacement talk' }])
+    } finally {
+      usageScript.mockReset()
+      f.svc.close()
+    }
+  })
 
   function failUsageWrites(well: string, count: number): void {
     let attempts = 0

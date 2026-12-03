@@ -11,7 +11,10 @@
  * When the containment check refuses well.db (`checkWellDb`), the feature stays off for that vault:
  * no watcher, no scan, no table touched, and the reason is logged.
  */
-import { checkWellDb, isVaultChangeRelevant, loadUsage, scanTalkUsage, type PoolCheckState, type ScanOutcome, type UsageMap } from './talk-usage'
+import {
+  checkWellDb, isVaultChangeRelevant, loadUsage, resolveVault, sameVault, sameWellDb, scanTalkUsage,
+  type CheckedVault, type PoolCheckState, type ScanOutcome, type UsageMap
+} from './talk-usage'
 import { createSourceWatcher } from './source-watcher'
 
 export interface UsageWatch { close(): void }
@@ -49,6 +52,7 @@ interface Active {
   key: string
   well: string
   vault: string
+  binding: CheckedVault
   watch: UsageWatch
   poolState?: PoolCheckState
   failure?: string
@@ -58,6 +62,11 @@ function watchVault(vault: string, onChange: () => void): UsageWatch {
   const watcher = createSourceWatcher(() => onChange(), 4000, 30000)
   watcher.setSources([{ path: vault, recursive: true, accept: isVaultChangeRelevant }])
   return watcher
+}
+
+function vaultReplaced(active: Active): boolean {
+  const current = resolveVault(active.vault)
+  return current !== null && !sameVault(current, active.binding)
 }
 
 export function createTalkUsageService(deps: TalkUsageDeps): TalkUsageService {
@@ -109,7 +118,7 @@ export function createTalkUsageService(deps: TalkUsageDeps): TalkUsageService {
     const key = keyOf(well, vault)
     const wasWaiting = waitingForVault === key
     if (recovering && !wasWaiting) return
-    if (active && active.key === key) return
+    if (active?.key === key && !vaultReplaced(active)) return
     waitingForVault = null
     active?.watch.close()
     active = null
@@ -134,16 +143,15 @@ export function createTalkUsageService(deps: TalkUsageDeps): TalkUsageService {
     // overtaken while loading: install nothing, publish nothing; a fresh switch reads the new config
     if (closed || keyOf(deps.wellRoot(), deps.vaultRoot()) !== key) { void enqueue('sync'); return }
     // A mount or database can be replaced at the same path while SQLite is reading.
-    const checked = checkWellDb(well, vault)
-    if (!checked.ok || checked.vault !== db.vault || checked.file !== db.file ||
-      checked.vaultIdentity !== db.vaultIdentity || checked.fileIdentity !== db.fileIdentity) {
+    if (!sameWellDb(checkWellDb(well, vault), db)) {
       void enqueue('sync')
       return
     }
     usage = loaded
     let live = true
     const inner = (deps.watch ?? watchVault)(vault, () => { if (live) void enqueue('scan') })
-    active = { key, well, vault, watch: { close: () => { live = false; inner.close() } } }
+    const binding = { vault: db.vault, vaultIdentity: db.vaultIdentity }
+    active = { key, well, vault, binding, watch: { close: () => { live = false; inner.close() } } }
     deps.notify({ ok: true, reason: '' })
     void enqueue('scan')
   }
@@ -155,17 +163,25 @@ export function createTalkUsageService(deps: TalkUsageDeps): TalkUsageService {
       if (waitingForVault !== null) await doSync(true)
       return
     }
-    const isCurrent = (): boolean => !closed && active === a && keyOf(deps.wellRoot(), deps.vaultRoot()) === a.key
-    if (!isCurrent()) return
+    const isConfigured = (): boolean => !closed && active === a && keyOf(deps.wellRoot(), deps.vaultRoot()) === a.key
+    const isCurrent = (): boolean => isConfigured() && sameVault(resolveVault(a.vault), a.binding)
+    if (!isConfigured()) return
+    if (vaultReplaced(a)) { await doSync(); return }
     const outcome = await scan(a.well, a.vault, isCurrent, checkPool ? a.poolState : undefined)
-    if (!isCurrent() || outcome.status === 'unchanged') return
+    if (!isConfigured()) return
+    if (vaultReplaced(a)) { await doSync(); return }
+    if (outcome.status === 'unchanged') return
     if (outcome.status === 'ok') {
+      const db = checkWellDb(a.well, a.vault)
+      if (!db.ok || !sameVault(db, a.binding)) return
       let loaded: UsageMap | null = null
       try { loaded = await load(a.well, a.vault) } catch { /* keep what is published */ }
-      if (!isCurrent()) return
+      if (!isConfigured()) return
+      if (vaultReplaced(a)) { await doSync(); return }
+      if (!sameWellDb(checkWellDb(a.well, a.vault), db)) return
       if (loaded) {
         usage = loaded
-        a.poolState = { poolKey: outcome.poolKey }
+        a.poolState = { ...a.binding, poolKey: outcome.poolKey }
         if (a.failure) log('talk usage recovered')
         a.failure = undefined
       }
