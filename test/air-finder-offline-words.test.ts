@@ -1,8 +1,10 @@
 import { readFile } from 'node:fs/promises'
-import { chromium } from 'playwright'
+import { join } from 'node:path'
+import { DatabaseSync } from 'node:sqlite'
+import { chromium, type Route } from 'playwright'
 import { expect, test } from 'vitest'
 import { fixtureService } from './support/finder-service'
-import { useFinderModules } from './support/finder-offline-browser'
+import { snapshotFinderStorage, useFinderModules } from './support/finder-offline-browser'
 
 test('the offline shell worker is served as JavaScript without caching its HTTP response', async () => {
   const host = await fixtureService()
@@ -161,20 +163,33 @@ test.skipIf(process.env.SLIDEWELL_FINDER_DOM !== '1').each(['missing', 'throwing
 test.skipIf(process.env.SLIDEWELL_FINDER_DOM !== '1')('a second library can search live and only an explicit click forgets the previous library', async () => {
   const first = await fixtureService()
   try {
-    const second = await fixtureService(async ({ scope }) => { scope.libraryId = 'second-library' })
+    const second = await fixtureService(async ({ scope }) => {
+      scope.libraryId = 'second-library'
+      const db = new DatabaseSync(join(scope.wellRoot, 'well.db'))
+      try {
+        db.prepare('UPDATE well_fts SET slug = ? WHERE id = ?').run('second-library-lantern', 'a10000000001')
+      } finally {
+        db.close()
+      }
+    })
     try {
       const browser = await chromium.launch({ headless: true })
       try {
         const page = await browser.newPage()
         await useFinderModules(page)
         await page.goto(first.base)
-        const search = async () => {
-          await page.getByRole('searchbox').fill('lantern')
+        await page.waitForFunction(() => navigator.serviceWorker.controller !== null)
+        const search = async (query = 'lantern') => {
+          await page.getByRole('searchbox').fill(query)
           await page.getByRole('button', { name: 'Search', exact: true }).click()
         }
-        const slide = page.getByRole('button', { name: /Lantern survey 1.1/ })
+        const originalSlide = page.getByRole('button', { name: /Lantern survey 1.1/ })
+        const originalImage = page.getByRole('button', { name: /^lantern photo\b/ })
+        const secondImage = page.getByRole('button', { name: /second library lantern/ })
         await search()
-        await slide.waitFor()
+        await originalSlide.waitFor()
+        await page.waitForFunction(() => Array.from(document.querySelectorAll<HTMLImageElement>('#results img'))
+          .every((image) => image.naturalWidth > 0))
         const original = await page.evaluate(async () => {
           const { previewCatalogue } = await window.importFinderAsset('/finder-preview-catalogue.js')
           const { pinPack, writePack } = await window.importFinderAsset('/finder-pinned-packs.js')
@@ -187,44 +202,99 @@ test.skipIf(process.env.SLIDEWELL_FINDER_DOM !== '1')('a second library can sear
           const pack = await pinPack({ libraryId: library.libraryId, item: image, operationId: 'pinned', budget })
           await queuePack({ libraryId: library.libraryId, item: image, operationId: 'pending', budget })
           const secondLibrary = { ...library, libraryId: 'second-library' }
-          const secondItem = { ...pack.item, libraryId: secondLibrary.libraryId }
+          const secondItem = { ...pack.item, libraryId: secondLibrary.libraryId, title: 'Earlier second library lantern' }
           await previewCatalogue().remember(secondLibrary, [secondItem])
           await offlineTransaction(['packs', 'settings'], 'readwrite', (packs, settings) =>
             writePack(packs, settings, 'pinned', secondItem, pack, budget))
           await queuePack({ libraryId: secondLibrary.libraryId, item: { ...secondItem, itemId: 'well:unmatched' },
             operationId: 'pending', budget })
-          return image.itemId
+          return pack.item
         })
         const alternateResults = await (await second.request('/api/search?mode=words&q=lantern')).json()
-        expect(alternateResults.items.some((item: { itemId: string }) => item.itemId === original)).toBe(true)
+        const shared = alternateResults.items.find((item: { itemId: string }) => item.itemId === original.itemId)
+        expect(shared).toMatchObject({ libraryId: 'second-library', title: 'second library lantern' })
+        expect(shared.sourceRevision).not.toBe(original.sourceRevision)
+        const kept = await snapshotFinderStorage(page)
+        expect(kept.settings.expectedLibrary).toBe('fixture-library')
+        expect(kept.previews).toEqual(expect.arrayContaining([
+          expect.objectContaining({ key: JSON.stringify(['fixture-library', 'well', original.itemId]), item: original,
+            preview: expect.objectContaining({ type: 'image/webp', sha256: expect.any(String) }) }),
+          expect.objectContaining({ key: JSON.stringify(['second-library', 'well', original.itemId]),
+            item: { ...original, libraryId: 'second-library', title: 'Earlier second library lantern' } })
+        ]))
+        for (const id of ['fixture-library', 'second-library']) {
+          expect(kept.packs).toContainEqual(expect.objectContaining({ key: JSON.stringify([id, 'pinned']),
+            item: expect.objectContaining({ libraryId: id, itemId: original.itemId }),
+            rendition: expect.objectContaining({ type: 'image/png', sha256: expect.any(String) }) }))
+          expect(kept.operations).toContainEqual(expect.objectContaining({ key: JSON.stringify([id, 'pending']),
+            item: expect.objectContaining({ libraryId: id }), state: 'waiting' }))
+        }
         const counts = (libraryId: string) => page.evaluate(async (id) => {
           const { offlineTransaction, result } = await window.importFinderAsset('/finder-offline-db.js')
           return offlineTransaction(['previews', 'packs', 'operations'], 'readonly', (...stores) =>
             Promise.all(stores.map((store) => result(store.index('library').count(id)))))
         }, libraryId)
-        const oldCounts = await counts('fixture-library')
-        expect(oldCounts).toEqual([expect.any(Number), 1, 1])
-        expect(oldCounts[0]).toBeGreaterThan(0)
-        await page.route('**/api/**', async (route) => {
+        const fromSecond = async (route: Route) => {
           const url = new URL(route.request().url())
           const response = await second.request(url.pathname + url.search)
           await route.fulfill({ status: response.status, contentType: response.headers.get('content-type')!,
             body: Buffer.from(await response.arrayBuffer()) })
-        })
+        }
+        await page.route('**/api/**', fromSecond)
         await page.reload()
         await page.waitForFunction(() => document.querySelector('#connection')?.textContent !== 'Connecting to the library…')
         expect(await page.locator('#connection').textContent()).toBe('This is a different library from the one kept on this computer.')
         await search()
-        await slide.click()
+        await secondImage.click()
+        await page.waitForFunction(() => document.querySelector<HTMLImageElement>('#preview')!.naturalWidth > 0)
         expect(await page.locator('#source').textContent()).toContain('second-library')
         expect(await page.locator('#results time').count()).toBe(0)
-        expect(await counts('fixture-library')).toEqual(oldCounts)
+        expect(await originalImage.count()).toBe(0)
+        expect(await snapshotFinderStorage(page), 'live second-library results must leave kept storage untouched')
+          .toEqual(kept)
+
+        await page.unroute('**/api/**', fromSecond)
+        await page.route('**/api/**', (route) => route.abort('internetdisconnected'))
+        await page.context().setOffline(true)
+        await page.reload()
+        await page.waitForFunction(() => document.querySelector<HTMLOptionElement>('option[value=meaning]')?.disabled)
+        await search()
+        await originalImage.click()
+        expect(await page.locator('#source').textContent()).toContain('fixture-library')
+        await page.locator('#source time').waitFor()
+        expect(await secondImage.count()).toBe(0)
+        expect(await page.getByRole('button', { name: /Earlier second library lantern/ }).count()).toBe(0)
+        await page.waitForFunction(() => document.querySelector<HTMLImageElement>('#preview')!.naturalWidth > 0)
+        const [download] = await Promise.all([
+          page.waitForEvent('download'), page.getByRole('button', { name: 'Download image' }).click()
+        ])
+        expect(await readFile((await download.path())!)).toEqual(first.fixture.bytes)
+        expect(await snapshotFinderStorage(page)).toEqual(kept)
+
+        await page.context().setOffline(false)
+        await page.unroute('**/api/**')
+        await page.reload()
+        // Return to the first library without matching the queued image and resuming its transfer.
+        await search('"lantern survey"')
+        await originalSlide.click()
+        expect(await page.locator('#source').textContent()).toContain('fixture-library')
+        expect(await page.locator('#results time').count()).toBe(0)
+        expect(await originalImage.count()).toBe(0)
+        const reconnected = await snapshotFinderStorage(page)
+        expect(reconnected.settings.expectedLibrary).toBe(kept.settings.expectedLibrary)
+        expect(reconnected.packs).toEqual(kept.packs)
+        expect(reconnected.operations).toEqual(kept.operations)
+
+        await page.route('**/api/**', fromSecond)
+        await page.reload()
+        await search()
+        await secondImage.waitFor()
         const forget = page.getByRole('button', { name: 'Forget the kept copy' })
         const [retried] = await Promise.all([
           page.waitForResponse((response) => response.url().includes('/api/search?')), forget.click()
         ])
         expect(retried.ok()).toBe(true)
-        await slide.waitFor()
+        await secondImage.waitFor()
         expect(await forget.count()).toBe(0)
         expect(await counts('fixture-library')).toEqual([0, 0, 0])
         expect(await counts('second-library')).toEqual([expect.any(Number), 1, 1])
