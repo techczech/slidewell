@@ -1,21 +1,34 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useLayoutEffect, useState } from 'react'
 import type { DeckCard, DeckDetail, MoreLikeThisResult, SlideClusterResult, SlideResult } from '../../preload'
 import { authorOf, talksLine } from './SearchCards'
 import { registry } from '../../shared/commands'
 import { CHECK_UPDATES, WHATS_NEW } from '../../shared/update-identity'
 
 export function DeckSidebar({
-  detail,
+  deck,
   onClose,
-  onSeeAll,
-  onReveal
+  onSeeAll
 }: {
-  detail: DeckDetail & { coverThumbUrl: string | null }
+  deck: DeckCard
   onClose: () => void
-  onSeeAll: () => void
-  onReveal: () => void
+  onSeeAll: (title: string) => void
 }): JSX.Element {
-  const rows: [string, string][] = [
+  const [reply, setReply] = useState<{ deck: DeckCard; detail: DeckDetail | null } | null>(null)
+  useLayoutEffect(() => {
+    let current = true
+    const publish = (detail: DeckDetail | null): void => {
+      if (current) setReply({ deck, detail })
+    }
+    void window.sw.archive.deckDetail(deck.id).then(
+      (detail) => publish(detail?.id === deck.id && detail.library === deck.library ? detail : null),
+      () => publish(null)
+    )
+    return () => { current = false }
+  }, [deck])
+
+  // A refreshed result can replace the card for the same presentation.
+  const detail = reply?.deck === deck ? reply.detail : undefined
+  const rows: [string, string][] = detail ? [
     ['Date', detail.date ? `${detail.date.slice(0, 10)} (${detail.dateSource})` : '—'],
     ['Folder', detail.category || '—'],
     ['File', detail.filename || '—'],
@@ -24,26 +37,32 @@ export function DeckSidebar({
     ['Owner', detail.ownership],
     ['Author', authorOf({ library: detail.library, ownership: detail.ownership, author: detail.author })],
     ['Source', detail.sourcePath || '—']
-  ]
+  ] : []
   return (
     <aside className="deck-sidebar">
       <div className="deck-sidebar-head">
-        <b>{detail.title}</b>
-        <button className="copyref" onClick={onClose}>✕</button>
+        <b>{detail?.title ?? deck.title}</b>
+        <button className="copyref" onClick={onClose} aria-label="Close presentation details">✕</button>
       </div>
-      {detail.coverThumbUrl && <img className="deck-sidebar-cover" src={detail.coverThumbUrl} alt="" />}
-      <div className="details-table">
-        {rows.map(([k, v]) => (
-          <div className="drow" key={k}>
-            <span className="dk">{k}</span>
-            <span className="dv">{v}</span>
+      {detail ? (
+        <>
+          {deck.coverThumbUrl && <img className="deck-sidebar-cover" src={deck.coverThumbUrl} alt="" />}
+          <div className="details-table">
+            {rows.map(([k, v]) => (
+              <div className="drow" key={k}>
+                <span className="dk">{k}</span>
+                <span className="dv">{v}</span>
+              </div>
+            ))}
           </div>
-        ))}
-      </div>
-      <div className="details-actions">
-        <button className="primary-btn" onClick={onSeeAll}>See all slides</button>
-        <button className="copyref" onClick={onReveal}>Reveal in Finder</button>
-      </div>
+          <div className="details-actions">
+            <button className="primary-btn" onClick={() => onSeeAll(detail.title)}>See all slides</button>
+            <button className="copyref" onClick={() => void window.sw.archive.reveal(deck.coverThumbUrl)}>Reveal in Finder</button>
+          </div>
+        </>
+      ) : (
+        <p role="status">{detail === undefined ? 'Loading presentation details…' : 'Presentation details unavailable.'}</p>
+      )}
     </aside>
   )
 }

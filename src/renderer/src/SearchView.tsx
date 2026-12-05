@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type Dispatch, type SetStateAction } from 'react'
-import type { SlideResult, SlideClusterResult, SearchFilters, CategoryCount, DeckInfo, DeckCard, DeckDetail, FromFilter, KindFilter, FromCounts, MatchMode } from '../../preload'
+import type { SlideResult, SlideClusterResult, SearchFilters, CategoryCount, DeckInfo, DeckCard, FromFilter, KindFilter, FromCounts, MatchMode } from '../../preload'
 import { commandForEvent, MAIN_COMMANDS } from '../../shared/commands'
 import { CHECK_UPDATES, WHATS_NEW } from '../../shared/update-identity'
 import { usePictureStatus } from './PictureSearch'
@@ -109,7 +109,6 @@ export function useSearchView({
   const [groupByDeck, setGroupByDeck] = useState(false)
   const [clusters, setClusters] = useState<SlideClusterResult[]>([])
   const [deckCards, setDeckCards] = useState<DeckCard[]>([])
-  const [selectedDeck, setSelectedDeck] = useState<(DeckDetail & { coverThumbUrl: string | null }) | null>(null)
   const [loading, setLoading] = useState(false)
   const [menu, setMenu] = useState<{ cluster: SlideClusterResult; x: number; y: number } | null>(null)
   const [lightbox, setLightbox] = useState<{ list: SlideResult[]; index: number } | null>(null)
@@ -299,6 +298,7 @@ export function useSearchView({
   const deckMode = filters.type === 'decks' && !deckFilter
   const navCount = deckMode ? sortedDecks.length : orderedReps.length
   const current: SlideResult | DeckCard | null = sel >= 0 && sel < navCount ? (deckMode ? sortedDecks[sel] : orderedReps[sel]) : null
+  const selectedDeck = deckMode ? current as DeckCard | null : null
   const selectedRep = !deckMode && sel >= 0 && sel < orderedReps.length ? orderedReps[sel] : null
   // the lightbox-aware target for ⌘K / shortcuts: the image being viewed in the slideshow, else the grid selection
   const activeItem: SlideResult | DeckCard | null = lightbox ? lightbox.list[lightbox.index] : current
@@ -487,16 +487,6 @@ export function useSearchView({
     window.addEventListener('keydown', onKey)
     return () => window.removeEventListener('keydown', onKey)
   }, [appView, activeItem, deckMode, lightbox, bindings, runCommand])
-
-  // when inspecting a deck, fetch its full metadata (re-fetches as selection moves)
-  useEffect(() => {
-    if (inspectorOpen && deckMode && current) {
-      const d = current as DeckCard
-      void window.sw.archive.deckDetail(d.id).then((det) => {
-        if (det) setSelectedDeck({ ...det, coverThumbUrl: d.coverThumbUrl })
-      })
-    }
-  }, [inspectorOpen, deckMode, current])
 
   // keep the selected card scrolled into view as you arrow through
   useEffect(() => {
@@ -885,16 +875,14 @@ export function useSearchView({
         (deckMode
           ? selectedDeck && (
               <DeckSidebar
-                detail={selectedDeck}
+                key={`${selectedDeck.library}:${selectedDeck.id}`}
+                deck={selectedDeck}
                 onClose={() => setInspectorOpen(false)}
-                onSeeAll={() => {
-                  const pid = selectedDeck.id
-                  const title = selectedDeck.title
+                onSeeAll={(title) => {
                   setInspectorOpen(false)
                   setFilters((f) => ({ ...f, type: 'slides' }))
-                  setDeckFilter({ pid, title })
+                  setDeckFilter({ pid: selectedDeck.id, title })
                 }}
-                onReveal={() => void window.sw.archive.reveal(selectedDeck.coverThumbUrl)}
               />
             )
           : shownHit && (
