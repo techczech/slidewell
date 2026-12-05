@@ -61,8 +61,9 @@ try {
     await card(a).waitFor()
     await card(b).waitFor()
   }
-  const waitForTitle = (deck) => win.waitForFunction(
-    (expected) => document.querySelector('.deck-sidebar-head b')?.textContent === expected, deck.title
+  const waitForDetail = (deck) => win.waitForFunction(
+    (expected) => document.querySelector('.deck-sidebar-head b')?.textContent === expected &&
+      document.querySelector('.deck-sidebar .details-table') !== null, deck.title
   )
   const hold = async (key, deck) => {
     await app.evaluate((_electron, { key, pid }) => {
@@ -100,7 +101,7 @@ try {
   await card(a).click()
   await waitForHeldDetail('late-a', a)
   await card(b).click()
-  await waitForTitle(b)
+  await waitForDetail(b)
   await release('late-a')
   check('Late A leaves the sidebar on selected B', await sidebarTitle(), b.title)
   await seeAll.click()
@@ -112,7 +113,7 @@ try {
 
   await openPresentations()
   await card(a).click()
-  await waitForTitle(a)
+  await waitForDetail(a)
   await hold('pending-b', b)
   await card(b).click()
   await waitForHeldDetail('pending-b', b)
@@ -128,7 +129,7 @@ try {
   check('While B is pending, Reveal targets no file', revealCalls.map((url) =>
     Buffer.from(new URL(url).pathname.slice(1), 'base64url').toString().split('/').slice(-3).join('/')), [])
   await release('pending-b')
-  await waitForTitle(b)
+  await waitForDetail(b)
 } finally {
   await app.close()
 }
