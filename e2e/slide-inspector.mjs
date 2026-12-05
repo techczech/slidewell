@@ -1,0 +1,135 @@
+// Run after a source build: node e2e/slide-inspector.mjs
+import assert from 'node:assert/strict'
+import { execFileSync } from 'node:child_process'
+import { copyFileSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { join } from 'node:path'
+import { fileURLToPath } from 'node:url'
+import { finish } from './support/result.mjs'
+import { createScratch, launchHidden } from './support/scratch.mjs'
+
+const a = { deck: 'smoke-deck-1', order: 2, title: 'Calendars', asset: 'assets/calendars.webp' }
+const b = { deck: 'smoke-deck-2', order: 2, title: 'Orchids', asset: 'assets/orchids.webp' }
+const scratch = createScratch('sd')
+console.log('Fixture and profile:', scratch)
+const archiveRoot = execFileSync(process.execPath, [
+  fileURLToPath(new URL('./support/make-smoke-archive.mjs', import.meta.url)), scratch
+], { encoding: 'utf8' }).trim()
+
+// Give the selected slides distinct asset URLs, independent of their render thumbnails.
+for (const slide of [a, b]) {
+  const extracted = join(archiveRoot, 'extracted', slide.deck)
+  const file = join(extracted, 'presentation.json')
+  const doc = JSON.parse(readFileSync(file, 'utf8'))
+  const node = doc.sections[0].slides.find(({ order }) => order === slide.order)
+  node.content.find(({ type }) => type === 'image').src = slide.asset
+  copyFileSync(join(extracted, 'assets/sample.webp'), join(extracted, slide.asset))
+  writeFileSync(file, JSON.stringify(doc))
+  slide.json = JSON.stringify(node, null, 2)
+}
+
+const userData = join(scratch, 'userData')
+mkdirSync(userData)
+writeFileSync(join(userData, 'config.json'), JSON.stringify({
+  archiveRoot, wellRoot: join(scratch, 'well'), othersArchiveRoot: join(scratch, 'others'),
+  vaultRoot: join(scratch, 'no-vault')
+}))
+
+const app = await launchHidden(userData, join(scratch, 'home'), { isolatePreferences: true })
+const failures = []
+try {
+  const win = await app.firstWindow({ timeout: 20000 })
+  win.setDefaultTimeout(10000)
+  await win.waitForLoadState('domcontentloaded')
+  await app.evaluate(({ BrowserWindow, ipcMain }) => {
+    const { ipc } = BrowserWindow.getAllWindows()[0].webContents
+    const gates = []
+    globalThis.slideTestGates = gates
+    // Hold delivery only. Use the production preload and read the generated archive
+    // through the real handlers for both requests.
+    for (const channel of ['archive:slide-structure', 'archive:slide-images']) {
+      const readDetail = ipcMain._invokeHandlers.get(channel)
+      if (!readDetail) throw new Error(`Handler missing: ${channel}`)
+      ipc.handle(channel, async (event, deck, order) => {
+        const gate = gates.find((g) => !g.claimed && g.channel === channel && g.deck === deck && g.order === order)
+        if (gate) gate.claimed = true
+        const reply = await readDetail(event, deck, order)
+        if (gate) {
+          gate.arrive(reply)
+          await gate.held
+        }
+        return reply
+      })
+    }
+  })
+
+  const sidebar = win.locator('.deck-sidebar')
+  const title = sidebar.locator('.deck-sidebar-head b')
+  const json = sidebar.locator('.inspector-json')
+  const assets = sidebar.locator('.inspector-asset:not(.wide)')
+  const card = (slide) => win.locator('main .card').filter({
+    has: win.getByText(slide.title, { exact: true })
+  })
+  const channels = { json: 'archive:slide-structure', assets: 'archive:slide-images' }
+
+  const hold = (key, kind, { deck, order }) => app.evaluate((_electron, params) => {
+    const { promise: arrived, resolve: arrive } = Promise.withResolvers()
+    const { promise: held, resolve: release } = Promise.withResolvers()
+    globalThis.slideTestGates.push({ ...params, arrived, arrive, held, release })
+  }, { key, channel: channels[kind], deck, order })
+  const waitForHeld = (key) => app.evaluate((_electron, id) => {
+    const gate = globalThis.slideTestGates.find((g) => g.key === id)
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error(`No reply reached gate ${id}`)), 10000)
+      gate.arrived.then((reply) => {
+        clearTimeout(timer)
+        resolve(reply)
+      })
+    })
+  }, key)
+  const release = async (key) => {
+    await app.evaluate((_electron, id) => {
+      globalThis.slideTestGates.find((g) => g.key === id).release()
+    }, key)
+    await win.evaluate(async () => {
+      // An IPC round trip followed by paint lets the released reply reach the UI.
+      await window.sw.archive.available()
+      await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)))
+    })
+  }
+  const assetUrls = () => assets.evaluateAll((imgs) => imgs.map((img) => img.getAttribute('src')))
+  const assetUrl = (slide) => `swarchive://f/${Buffer.from(join(archiveRoot, 'extracted', slide.deck, slide.asset)).toString('base64url')}`
+  const waitForDetails = (slide) => win.waitForFunction(({ expectedTitle, expectedJson, expectedAsset }) =>
+    document.querySelector('.deck-sidebar-head b')?.textContent === expectedTitle &&
+    document.querySelector('.inspector-json')?.textContent === expectedJson &&
+    document.querySelector('.inspector-asset:not(.wide)')?.getAttribute('src') === expectedAsset,
+  { expectedTitle: slide.title, expectedJson: slide.json, expectedAsset: assetUrl(slide) })
+  const check = (name, actual, expected) => {
+    try {
+      assert.deepEqual(actual, expected)
+      console.log(`PASS  ${name}`)
+    } catch (error) {
+      console.log(`FAIL  ${name}\n${error.message}`)
+      failures.push(name)
+    }
+  }
+
+  await hold('a-json', 'json', a)
+  await hold('a-assets', 'assets', a)
+  await card(a).click()
+  await win.keyboard.press('i')
+  await sidebar.waitFor()
+  assert.equal(await title.textContent(), a.title)
+  assert.equal(await waitForHeld('a-json'), a.json)
+  assert.deepEqual(await waitForHeld('a-assets'), [{ thumbUrl: assetUrl(a) }])
+
+  await card(b).click()
+  await waitForDetails(b)
+  await release('a-assets')
+  check('Late A assets leave B asset URLs visible', await assetUrls(), [assetUrl(b)])
+  await release('a-json')
+  check('Late A reads leave B title visible', await title.textContent(), b.title)
+  check('Late A JSON leaves B JSON visible', await json.textContent(), b.json)
+} finally {
+  await app.close()
+}
+finish(failures.length ? failures.join(', ') : null)
