@@ -85,6 +85,28 @@ describe('slideStructure', () => {
     expect(deckDetail(root, join(root, 'cache'), id)).toMatchObject({ slideCount: 1 })
   })
 
+  it('returns no structure or images for a missing order in a numbered deck', () => {
+    const id = 'missing-numbered-slide'
+    deck(id, [1, 3], false)
+    writeFileSync(join(root, 'extracted', id, 'presentation.json'), JSON.stringify({ sections: [
+      { slides: [{ order: 1, blocks: [{ type: 'image', src: 'another-slide.png' }] }] },
+      { slides: true },
+      { slides: [{ order: 3 }] },
+    ] }))
+
+    expect(slideStructure(root, id, 2)).toBeNull()
+    expect(slideImages(root, id, 2)).toEqual([])
+  })
+
+  it('still selects by position in an unnumbered deck', () => {
+    const id = 'unnumbered-slides'
+    deck(id, [1, 2], false)
+    const slides = [{ title: 'First' }, { title: 'Second' }]
+    writeFileSync(join(root, 'extracted', id, 'presentation.json'), JSON.stringify({ sections: [{ slides }] }))
+
+    expect(JSON.parse(slideStructure(root, id, 1) ?? '{}')).toEqual(slides[1])
+  })
+
   it('returns the node whose order matches, not the next one', () => {
     expect(JSON.parse(slideStructure(root, 'one-based', 1) ?? '{}').order).toBe(1)
     expect(JSON.parse(slideStructure(root, 'zero-based', 0) ?? '{}').order).toBe(0)

@@ -180,14 +180,17 @@ export function renderPath(root: string, presentationId: string, slideOrder: num
 
 /**
  * The presentation.json node for one slide: the one whose `order` equals slideOrder (the extractor's
- * numbering, usually from 1); falls back to positional indexing only for nodes without `order`.
+ * numbering, usually from 1). Positional indexing is reserved for entirely unnumbered decks.
  */
 function slideNode(slides: unknown[], slideOrder: number | null): unknown {
-  if (slideOrder !== null && slideOrder !== undefined) {
-    const byOrder = slides.find((s) => (s as { order?: unknown } | null)?.order === slideOrder)
-    if (byOrder) return byOrder
+  let numbered = false
+  for (const slide of slides) {
+    const order = (slide as { order?: unknown } | null)?.order
+    if (typeof order !== 'number') continue
+    if (order === slideOrder) return slide
+    numbered = true
   }
-  return slides[slideOrder ?? 0] ?? slides[0]
+  return numbered ? null : slides[slideOrder ?? 0] ?? slides[0] ?? null
 }
 
 /** Probe the content-addressed media-store for <sha>.<ext> across common extensions. */
@@ -505,9 +508,8 @@ function readSlideSections(root: string, deck: string): unknown[][] {
 /** The structured content of one slide (its presentation.json node), pretty-printed — for "copy structure". */
 export function slideStructure(root: string, deck: string, slideOrder: number | null): string | null {
   if (!deck) return null
-  const slides = readSlideSections(root, deck).flat()
-  if (slides.length === 0) return null
-  return JSON.stringify(slideNode(slides, slideOrder), null, 2)
+  const node = slideNode(readSlideSections(root, deck).flat(), slideOrder)
+  return node == null ? null : JSON.stringify(node, null, 2)
 }
 
 /**
