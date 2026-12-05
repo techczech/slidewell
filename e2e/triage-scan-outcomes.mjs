@@ -14,6 +14,8 @@ const chosen = join(work, 'chosen')
 for (const path of [userData, archive, source, chosen]) mkdirSync(path)
 const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==', 'base64')
 writeFileSync(join(source, 'fixture-start.png'), png)
+writeFileSync(join(chosen, 'Beacon.png'), Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==', 'base64'))
+writeFileSync(join(chosen, 'Unrelated.png'), Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8/5+hHgAHggJ/PchI7wAAAABJRU5ErkJggg==', 'base64'))
 writeFileSync(join(userData, 'config.json'), JSON.stringify({
   archiveRoot: archive, wellRoot: join(work, 'well'), othersArchiveRoot: join(work, 'others'),
   vaultRoot: join(work, 'vault'), screenshotRoot: source
@@ -32,11 +34,18 @@ try {
   const errors = []
   win.on('pageerror', (error) => errors.push(error.message))
   await app.evaluate(({ BrowserWindow, dialog, ipcMain }, folder) => {
-    const { ipc } = BrowserWindow.getAllWindows()[0].webContents
+    const { webContents } = BrowserWindow.getAllWindows()[0]
+    const { ipc } = webContents
     const channel = 'triage:scan'
     const scan = ipcMain._invokeHandlers.get(channel)
     if (!scan) throw new Error('Triage scan handler not registered')
-    const state = globalThis.scanTest = { calls: 0, gate: null, choices: 0, folder }
+    const state = globalThis.scanTest = { calls: 0, gate: null, choices: 0, folder, muteUpdates: false }
+    const send = webContents.send.bind(webContents)
+    webContents.send = (name, ...args) => {
+      // The retry must refresh from its own reply even without scan notifications.
+      if (state.muteUpdates && (name === 'triage:progress' || name === 'triage:changed')) return
+      send(name, ...args)
+    }
     dialog.showOpenDialog = async () => {
       state.choices++
       return state.folder ? { canceled: false, filePaths: [state.folder] } : { canceled: true, filePaths: [] }
@@ -131,6 +140,23 @@ try {
   await failure('Folder choice reports a declared scan failure', choose, 'decline')
   assert.equal(await panel.locator('.triage-root').getAttribute('title'), chosen)
   await failure('Rescan recovers from a rejected reply', scan, 'reject')
+
+  assert.equal(await scan.isEnabled(), true, 'Rescan is unavailable for retry')
+  const search = panel.getByRole('textbox')
+  await search.fill('Beacon')
+  await panel.getByText('No undecided items.', { exact: true }).waitFor()
+  await app.evaluate(() => { globalThis.scanTest.muteUpdates = true })
+  const beforeRetry = await callCounts()
+  await scan.click()
+  await progress.filter({ hasText: '2 new · 2 media files' }).waitFor()
+  await panel.getByText('Beacon.png', { exact: true }).waitFor()
+  check('A successful retry refreshes rows under the active Triage query', {
+    ...await snapshot(), query: await search.inputValue(), rows: await panel.locator('.triage-name').allTextContents(),
+    calls: await callCounts()
+  }, {
+    busy: false, result: '2 new · 2 media files', query: 'Beacon', rows: ['Beacon.png'],
+    calls: { scans: beforeRetry.scans + 1, choices: beforeRetry.choices }
+  })
 } catch (error) {
   console.error(error)
   failures.push(error.message)
