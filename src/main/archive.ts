@@ -130,35 +130,31 @@ function imagesDb(root: string): string {
  * to its page. The extractor numbers slides from 1, so page == slide_order for almost every deck —
  * but a few older extractions number from 0, so the manifest (the extractor's own pairing) wins.
  */
-interface RenderManifest {
-  renders?: Array<{ slide_order?: number; page?: number; render?: string | null }>
-}
-const manifestMemo = new Map<string, { mtimeMs: number; byOrder: Map<number, string | null> }>()
+const manifestMemo = new Map<string, { revision: string; byOrder: Map<number, string | null> }>()
 
 function renderManifest(root: string, presentationId: string): Map<number, string | null> | null {
   const mp = join(root, 'extracted', presentationId, 'renders.json')
-  let mtimeMs: number
+  const byOrder = new Map<number, string | null>()
   try {
-    mtimeMs = statSync(mp).mtimeMs
+    const stat = statSync(mp, { bigint: true })
+    if (!stat.isFile()) return null
+    const revision = [stat.dev, stat.ino, stat.size, stat.ctimeNs, stat.mtimeNs].join(':')
+    const hit = manifestMemo.get(mp)
+    if (hit?.revision === revision) return hit.byOrder
+    const manifest: unknown = JSON.parse(readFileSync(mp, 'utf8'))
+    if (!manifest || typeof manifest !== 'object' || !('renders' in manifest) || !Array.isArray(manifest.renders)) return null
+    for (const row of manifest.renders) {
+      if (!row || typeof row !== 'object' || !Number.isInteger(row.slide_order)) continue
+      const render: unknown = row.render
+      const rel = typeof render === 'string' && render && !render.split(/[\\/]/).includes('..') ? render : null
+      byOrder.set(row.slide_order, rel)
+    }
+    manifestMemo.set(mp, { revision, byOrder })
+    return byOrder
   } catch {
     manifestMemo.delete(mp)
     return null
   }
-  const hit = manifestMemo.get(mp)
-  if (hit && hit.mtimeMs === mtimeMs) return hit.byOrder
-  const byOrder = new Map<number, string | null>()
-  try {
-    const m = JSON.parse(readFileSync(mp, 'utf8')) as RenderManifest
-    for (const e of m.renders ?? []) {
-      if (typeof e.slide_order !== 'number') continue
-      const rel = typeof e.render === 'string' && e.render && !e.render.split(/[\\/]/).includes('..') ? e.render : null
-      byOrder.set(e.slide_order, rel)
-    }
-  } catch {
-    return null
-  }
-  manifestMemo.set(mp, { mtimeMs, byOrder })
-  return byOrder
 }
 
 /** Absolute path to render PAGE n (1-based: page 1 = the title slide), or null when not rendered. */
@@ -488,21 +484,30 @@ export async function searchArchive(
   return clusterHits(enriched)
 }
 
+// Each readable section contributes its own slides even if a sibling is damaged.
+function readSlideSections(root: string, deck: string): unknown[][] {
+  try {
+    const doc: unknown = JSON.parse(readFileSync(join(root, 'extracted', deck, 'presentation.json'), 'utf8'))
+    if (!doc || typeof doc !== 'object' || !('sections' in doc) || !Array.isArray(doc.sections)) return []
+    const sections: unknown[][] = []
+    for (const section of doc.sections) {
+      if (!section || typeof section !== 'object' || Array.isArray(section)) continue
+      const slides: unknown = section.slides
+      if (slides == null) sections.push([])
+      else if (Array.isArray(slides)) sections.push(slides)
+    }
+    return sections
+  } catch {
+    return []
+  }
+}
+
 /** The structured content of one slide (its presentation.json node), pretty-printed — for "copy structure". */
 export function slideStructure(root: string, deck: string, slideOrder: number | null): string | null {
   if (!deck) return null
-  const pj = join(root, 'extracted', deck, 'presentation.json')
-  let doc: { sections?: Array<{ slides?: unknown[] }> }
-  try {
-    doc = JSON.parse(readFileSync(pj, 'utf8'))
-  } catch {
-    return null
-  }
-  const slides: unknown[] = []
-  for (const section of doc.sections ?? []) for (const sl of section.slides ?? []) slides.push(sl)
+  const slides = readSlideSections(root, deck).flat()
   if (slides.length === 0) return null
-  const node = slideNode(slides, slideOrder)
-  return JSON.stringify(node, null, 2)
+  return JSON.stringify(slideNode(slides, slideOrder), null, 2)
 }
 
 /**
@@ -514,10 +519,7 @@ export function slideStructure(root: string, deck: string, slideOrder: number | 
 export function slideImages(root: string, deck: string, slideOrder: number | null): Array<{ absPath: string | null; src: string }> {
   if (!deck) return []
   try {
-    const doc = JSON.parse(readFileSync(join(root, 'extracted', deck, 'presentation.json'), 'utf8')) as { sections?: Array<{ slides?: unknown[] }> }
-    const slides: unknown[] = []
-    for (const s of doc.sections ?? []) for (const sl of s.slides ?? []) slides.push(sl)
-    const node = slideNode(slides, slideOrder)
+    const node = slideNode(readSlideSections(root, deck).flat(), slideOrder)
     if (!node) return []
     const srcs: string[] = []
     const walk = (o: unknown): void => {
@@ -729,17 +731,9 @@ export interface DeckDetail {
 export function deckDetail(root: string, cacheDir: string, pid: string): DeckDetail | null {
   if (!pid) return null
   const m = loadDeckMeta(root, cacheDir)[pid]
-  let sectionCount = 0
-  let slideCount = 0
-  try {
-    const doc = JSON.parse(readFileSync(join(root, 'extracted', pid, 'presentation.json'), 'utf8')) as {
-      sections?: Array<{ slides?: unknown[] }>
-    }
-    sectionCount = (doc.sections ?? []).length
-    for (const s of doc.sections ?? []) slideCount += (s.slides ?? []).length
-  } catch {
-    /* no json */
-  }
+  const sections = readSlideSections(root, pid)
+  const sectionCount = sections.length
+  const slideCount = sections.reduce((count, slides) => count + slides.length, 0)
   return {
     id: pid,
     title: m?.title || pid,
