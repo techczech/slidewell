@@ -9,6 +9,7 @@ import { createScratch, launchHidden } from './support/scratch.mjs'
 
 const a = { deck: 'smoke-deck-1', order: 2, title: 'Calendars', asset: 'assets/calendars.webp' }
 const b = { deck: 'smoke-deck-2', order: 2, title: 'Orchids', asset: 'assets/orchids.webp' }
+const c = { deck: a.deck, order: 3, title: 'Lanterns', asset: 'assets/lanterns.webp' }
 const scratch = createScratch('sd')
 console.log('Fixture and profile:', scratch)
 const archiveRoot = execFileSync(process.execPath, [
@@ -16,7 +17,7 @@ const archiveRoot = execFileSync(process.execPath, [
 ], { encoding: 'utf8' }).trim()
 
 // Give the selected slides distinct asset URLs, independent of their render thumbnails.
-for (const slide of [a, b]) {
+for (const slide of [a, b, c]) {
   const extracted = join(archiveRoot, 'extracted', slide.deck)
   const file = join(extracted, 'presentation.json')
   const doc = JSON.parse(readFileSync(file, 'utf8'))
@@ -42,7 +43,7 @@ try {
   await win.waitForLoadState('domcontentloaded')
   const pageErrors = []
   win.on('pageerror', (error) => pageErrors.push(error.message))
-  await app.evaluate(({ BrowserWindow, ipcMain }) => {
+  await app.evaluate(({ BrowserWindow, ipcMain }, similar) => {
     const { ipc } = BrowserWindow.getAllWindows()[0].webContents
     const gates = []
     globalThis.slideTestGates = gates
@@ -64,7 +65,16 @@ try {
         return reply
       })
     }
-  })
+    // Only the ranking is synthetic. The selected suggestion and both its detail
+    // replies come through the real archive handlers.
+    const readPictureStatus = ipcMain._invokeHandlers.get('picture:status')
+    const readDeckSlides = ipcMain._invokeHandlers.get('archive:deck-slides')
+    ipc.handle('picture:status', async (event) => ({ ...await readPictureStatus(event), model: 'ready' }))
+    ipc.handle('archive:more-like-this', async (event) => {
+      const items = await readDeckSlides(event, similar.deck)
+      return { state: 'ok', items: items.filter((item) => item.slideOrder === similar.order) }
+    })
+  }, b)
 
   const sidebar = win.locator('.deck-sidebar')
   const title = sidebar.locator('.deck-sidebar-head b')
@@ -143,7 +153,7 @@ try {
   await waitForDetails(b)
   await release('stale-assets-error', 'error')
   await release('stale-json-error', 'error')
-  check('Late A errors leave B JSON visible', await json.textContent(), b.json)
+  check('Late A errors leave B JSON visible', await json.allTextContents(), [b.json])
   check('Late A errors leave B asset URLs visible', await assetUrls(), [assetUrl(b)])
 
   const hasStatus = async (message) =>
@@ -173,6 +183,67 @@ try {
     check(`B JSON survives B asset ${outcome}`, await json.textContent(), b.json)
   }
   check('Slide detail rejections are handled', pageErrors.filter((error) => error.includes('Fixture slide detail read failed')), [])
+
+  const holdDetails = async (key, slide) => {
+    await hold(`${key}-json`, 'json', slide)
+    await hold(`${key}-assets`, 'assets', slide)
+  }
+  const waitForBoth = async (key) => {
+    await waitForHeld(`${key}-json`)
+    await waitForHeld(`${key}-assets`)
+  }
+  const releaseBoth = async (key) => {
+    await release(`${key}-assets`)
+    await release(`${key}-json`)
+  }
+  const readDetails = async () => ({
+    title: await title.textContent(), json: await json.allTextContents(), urls: await assetUrls()
+  })
+  const expectedDetails = (slide) => ({ title: slide.title, json: [slide.json], urls: [assetUrl(slide)] })
+
+  await holdDetails('first-a', a)
+  await card(a).click()
+  await waitForBoth('first-a')
+  await holdDetails('same-deck-c', c)
+  await card(c).click()
+  await waitForBoth('same-deck-c')
+  await holdDetails('latest-a', a)
+  await card(a).click()
+  await waitForBoth('latest-a')
+  await releaseBoth('first-a')
+  check('A → C → A waits for the newest A replies', await readDetails(), { title: a.title, json: [], urls: [] })
+  await releaseBoth('latest-a')
+  await waitForDetails(a)
+  await releaseBoth('same-deck-c')
+  check('Late C replies leave current A details visible in the same deck', await readDetails(), expectedDetails(a))
+
+  await card(b).click()
+  await waitForDetails(b)
+  await holdDetails('before-pin', a)
+  await card(a).click()
+  await waitForBoth('before-pin')
+  await sidebar.getByRole('button', { name: 'More like this', exact: true }).click()
+  await sidebar.locator('.mlt-item').click()
+  await waitForDetails(b)
+  await releaseBoth('before-pin')
+  check('Pinned B keeps its own details after the selected A replies arrive', await readDetails(), expectedDetails(b))
+  await sidebar.getByRole('button', { name: 'back to the list', exact: true }).click()
+  await waitForDetails(a)
+  check('Back to the list restores A details', await readDetails(), expectedDetails(a))
+
+  await holdDetails('before-close', b)
+  await card(b).click()
+  await waitForBoth('before-close')
+  await sidebar.locator('.deck-sidebar-head button').click()
+  await sidebar.waitFor({ state: 'hidden' })
+  await holdDetails('after-reopen', b)
+  await win.keyboard.press('i')
+  await waitForBoth('after-reopen')
+  await releaseBoth('before-close')
+  check('Reopened B waits for its own replies', await readDetails(), { title: b.title, json: [], urls: [] })
+  await releaseBoth('after-reopen')
+  await waitForDetails(b)
+  check('Reopened B displays its own replies', await readDetails(), expectedDetails(b))
 } finally {
   await app.close()
 }
