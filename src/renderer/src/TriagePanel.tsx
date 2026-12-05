@@ -24,12 +24,53 @@ function groupByDateList(items: TriageItem[]): Array<[string, TriageItem[]]> {
   return groups
 }
 
+// App owns the scan so changing views cannot open a second scan or lose the pending result.
+export function useTriageScan() {
+  const [scanPhase, setScanPhase] = useState<'choosing' | 'scanning' | null>(null)
+  const scanPending = useRef(false)
+  const [progress, setProgress] = useState('')
+  const [scanRevision, setScanRevision] = useState(0)
+
+  const scan = useCallback(async (entry: 'rescan' | 'choose-folder') => {
+    if (scanPending.current) return
+    scanPending.current = true
+    try {
+      if (entry === 'choose-folder') {
+        setScanPhase('choosing')
+        if (!(await window.sw.settings.chooseScreenshotFolder())) return
+      }
+      setScanPhase('scanning')
+      setProgress('scanning…')
+      const r = await window.sw.triage.scan()
+      setProgress(r.ok ? `${r.indexed} new · ${r.total} media files` : 'scan failed')
+    } catch {
+      setProgress('scan failed')
+    } finally {
+      scanPending.current = false
+      setScanPhase(null)
+    }
+    setScanRevision((revision) => revision + 1)
+  }, [])
+
+  return { scan, scanPhase, progress, setProgress, scanRevision }
+}
+
 // ADR-0029: triage a source folder of screenshots/videos. Reads but never owns the folder; include
 // promotes a file into the well, exclude remembers its hash. The App's global keyboard layer yields
 // to this panel (it bails while the Triage tab is showing), so we run our own. Triage is a main tab;
 // its fifth tab, Auto sorting, is not a grid: the grid controls and grid keys are off there.
 export type TriageTab = 'undecided' | 'selected' | 'excluded' | 'all' | 'auto'
-export function TriagePanel({ tab, onTab, onReview, onSettings, onChanged, onToast }: { tab: TriageTab; onTab: (t: TriageTab) => void; onReview: () => void; onSettings: () => void; onChanged: () => void; onToast: (m: string) => void }): JSX.Element {
+export function TriagePanel({ tab, scanState, onTab, onReview, onSettings, onChanged, onToast }: {
+  tab: TriageTab
+  scanState: ReturnType<typeof useTriageScan>
+  onTab: (t: TriageTab) => void
+  onReview: () => void
+  onSettings: () => void
+  onChanged: () => void
+  onToast: (m: string) => void
+}): JSX.Element {
+  const { scan, scanPhase, progress, setProgress, scanRevision } = scanState
+  const scanning = scanPhase === 'scanning'
   const sorterBusy = useSorterBusy()
   const folders = useCaptureFolders()
   const root = folders && (folders.find((s) => s.exists)?.path ?? null)
@@ -51,8 +92,6 @@ export function TriagePanel({ tab, onTab, onReview, onSettings, onChanged, onToa
   const [sort, setSort] = useState<'scanned' | 'date-desc' | 'date-asc'>('scanned')
   const [apps, setApps] = useTickedApps() // the source apps ticked in the App menu (kept for the session)
   const [groupByDate, setGroupByDate] = useState(false)
-  const [scanning, setScanning] = useState(false)
-  const [progress, setProgress] = useState('')
   // The import run (started here, or already going when the panel opened); its result line stays until dismissed or the next run.
   const [imp, setImp] = useState<ImportState>(IDLE)
   const impRef = useRef<ImportState>(IDLE)
@@ -140,31 +179,11 @@ export function TriagePanel({ tab, onTab, onReview, onSettings, onChanged, onToa
       offProgress()
       offImport()
     }
-  }, [])
+  }, [setProgress])
 
   useEffect(() => {
     if (folders) void refresh()
-  }, [folders, refresh])
-
-  const scan = useCallback(async () => {
-    setScanning(true)
-    setProgress('scanning…')
-    const r = await window.sw.triage.scan()
-    setScanning(false)
-    setProgress(r.ok ? `${r.indexed} new · ${r.total} media files` : 'scan failed')
-    await refreshRef.current?.()
-  }, [])
-
-  const chooseFolder = useCallback(async () => {
-    const p = await window.sw.settings.chooseScreenshotFolder()
-    if (!p) return
-    setScanning(true)
-    setProgress('scanning…')
-    const r = await window.sw.triage.scan()
-    setScanning(false)
-    setProgress(`${r.indexed} new · ${r.total} media files`)
-    await refreshRef.current?.()
-  }, [])
+  }, [folders, refresh, scanRevision])
 
   const decide = useCallback(
     async (item: TriageItem, action: 'select' | 'exclude' | 'reset') => {
@@ -340,11 +359,11 @@ export function TriagePanel({ tab, onTab, onReview, onSettings, onChanged, onToa
               <button className="tb-btn" onClick={() => void paste()} title="Paste an image from the clipboard (⌘V)">
                 ⎘ Paste
               </button>
-              <button className="tb-btn" onClick={() => void scan()} disabled={scanning || !root} title="Re-scan the source for new files">
+              <button className="tb-btn" onClick={() => void scan('rescan')} disabled={scanPhase !== null || !root} title="Re-scan the source for new files">
                 {scanning ? '… scanning' : '⟳ Rescan'}
               </button>
               {!primaryMissing && (
-                <button className="tb-btn" onClick={() => void chooseFolder()}>
+                <button className="tb-btn" onClick={() => void scan('choose-folder')} disabled={scanPhase !== null}>
                   {root ? '⌖ Change folder' : '⌖ Choose folder'}
                 </button>
               )}
@@ -403,7 +422,7 @@ export function TriagePanel({ tab, onTab, onReview, onSettings, onChanged, onToa
           ) : root === null && counts.total === 0 && missingFolders.length === 0 ? (
             <div className="triage-empty">
               <p>Pick a screenshots folder to triage. SlideWell reads it but never moves, renames, or changes your files — only the ones you include are copied into the well.</p>
-              <button className="primary-btn" onClick={() => void chooseFolder()}>
+              <button className="primary-btn" onClick={() => void scan('choose-folder')} disabled={scanPhase !== null}>
                 ⌖ Choose folder
               </button>
             </div>
@@ -414,7 +433,7 @@ export function TriagePanel({ tab, onTab, onReview, onSettings, onChanged, onToa
                 <div className="triage-empty">
                   <p>{scanning ? 'Scanning…' : counts.total === 0 ? 'Nothing scanned yet.' : `No ${stateFilter} items.`}</p>
                   {root && counts.total === 0 && !scanning && (
-                    <button className="primary-btn" onClick={() => void scan()}>
+                    <button className="primary-btn" onClick={() => void scan('rescan')} disabled={scanPhase !== null}>
                       ⟳ Scan this folder
                     </button>
                   )}

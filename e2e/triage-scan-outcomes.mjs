@@ -36,8 +36,11 @@ try {
     const channel = 'triage:scan'
     const scan = ipcMain._invokeHandlers.get(channel)
     if (!scan) throw new Error('Triage scan handler not registered')
-    dialog.showOpenDialog = async () => ({ canceled: false, filePaths: [folder] })
-    const state = globalThis.scanTest = { calls: 0, gate: null }
+    const state = globalThis.scanTest = { calls: 0, gate: null, choices: 0, folder }
+    dialog.showOpenDialog = async () => {
+      state.choices++
+      return state.folder ? { canceled: false, filePaths: [state.folder] } : { canceled: true, filePaths: [] }
+    }
     ipc.handle(channel, async (event) => {
       state.calls++
       const gate = state.gate
@@ -54,7 +57,8 @@ try {
   const scan = panel.getByTitle('Re-scan the source for new files')
   const choose = panel.getByRole('button', { name: /Change folder/ })
   const progress = panel.locator('.triage-progress')
-  const snapshot = async () => ({ busy: await scan.isDisabled(), result: await progress.textContent() })
+  const snapshot = async () => ({ busy: await scan.isDisabled(), result: (await progress.allTextContents()).join('') })
+  const callCounts = () => app.evaluate(() => ({ scans: globalThis.scanTest.calls, choices: globalThis.scanTest.choices }))
   const flush = () => win.evaluate(async () => {
     // Let the preceding IPC reply and its React updates reach the DOM.
     await window.sw.archive.available()
@@ -89,10 +93,40 @@ try {
     await panel.getByRole('button', { name: /scanning/i }).waitFor()
     assert.equal(await app.evaluate(() => globalThis.scanTest.calls), calls + 1)
     console.log(JSON.stringify({ name, pending: await snapshot() }))
+    if (outcome === 'reject') {
+      const views = win.getByRole('tablist', { name: 'View' })
+      await views.getByRole('tab', { name: 'Search', exact: true }).click()
+      await panel.waitFor({ state: 'detached' })
+      await views.getByRole('tab', { name: 'Triage', exact: true }).click()
+      await panel.locator('.triage-root').waitFor()
+      check('Returning to Triage preserves the pending scan', await snapshot(), { busy: true, result: 'scanning…' })
+    }
+    const pendingCalls = await callCounts()
+    const bothDisabled = (await scan.isDisabled()) && (await choose.isDisabled())
+    await scan.evaluate((button) => button.click())
+    await choose.evaluate((button) => button.click())
+    await flush()
+    check(`${name} blocks both controls while scanning`, { bothDisabled, calls: await callCounts() }, {
+      bothDisabled: true, calls: pendingCalls
+    })
     await app.evaluate((_electron, value) => globalThis.scanTest.release(value), outcome)
     await flush()
     check(name, { ...await snapshot(), errors: errors.splice(0) }, { busy: false, result: 'scan failed', errors: [] })
   }
+
+  await scan.click()
+  await progress.filter({ hasText: '0 new · 1 media files' }).waitFor()
+  check('A zero-new scan reports the real total', await snapshot(), { busy: false, result: '0 new · 1 media files' })
+
+  const beforeCancel = await callCounts()
+  await app.evaluate(() => { globalThis.scanTest.folder = null })
+  await choose.click()
+  await flush()
+  check('A cancelled chooser starts no scan', { ...await snapshot(), choiceEnabled: await choose.isEnabled(), calls: await callCounts() }, {
+    busy: false, result: '0 new · 1 media files', choiceEnabled: true,
+    calls: { scans: beforeCancel.scans, choices: beforeCancel.choices + 1 }
+  })
+  await app.evaluate((_electron, folder) => { globalThis.scanTest.folder = folder }, chosen)
 
   await failure('Folder choice reports a declared scan failure', choose, 'decline')
   assert.equal(await panel.locator('.triage-root').getAttribute('title'), chosen)
