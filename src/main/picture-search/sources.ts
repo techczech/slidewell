@@ -36,15 +36,17 @@ export async function archiveRenders(archiveRoot: string, tag: string = archiveR
   for (const d of dirs) {
     if (!d.isDirectory() || d.name.startsWith('.')) continue
     const base = join(extracted, d.name)
-    let entries: RenderEntry[] | null = null
+    let entries: Array<RenderEntry | null> | null = null
     try {
-      entries = (JSON.parse(await readFile(join(base, 'renders.json'), 'utf8')) as { renders?: RenderEntry[] }).renders ?? []
+      const manifest = JSON.parse(await readFile(join(base, 'renders.json'), 'utf8')) as { renders?: unknown } | null
+      if (Array.isArray(manifest?.renders)) entries = manifest.renders
     } catch {
       entries = null
     }
     if (entries) {
       for (const e of entries) {
-        if (typeof e.slide_order !== 'number' || typeof e.render !== 'string' || !e.render) continue
+        if (typeof e?.slide_order !== 'number' || !Number.isInteger(e.slide_order)) continue
+        if (typeof e.render !== 'string' || !e.render) continue
         if (e.render.split(/[\\/]/).includes('..') || !IMAGE_EXT.test(e.render)) continue
         rows.push({ pid: d.name, order: e.slide_order, path: join(base, e.render) })
       }

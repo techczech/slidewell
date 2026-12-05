@@ -3,6 +3,7 @@ import { mkdtempSync, mkdirSync, renameSync, utimesSync, writeFileSync, rmSync }
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { deckDetail, renderPath, slideImages, slideStructure } from '../src/main/archive'
+import { archiveRenders } from '../src/main/picture-search/sources'
 
 // Fixture archive laid out the way ppt-archive's tools/renders writes it:
 // extracted/<id>/renders/slide_NNNN.webp (NNNN = 1-based page) + renders.json (slide_order → page).
@@ -67,6 +68,26 @@ describe('renderPath', () => {
   it('null order / unknown deck → null', () => {
     expect(renderPath(root, 'one-based', null)).toBeNull()
     expect(renderPath(root, 'missing', 1)).toBeNull()
+  })
+})
+
+describe('archiveRenders', () => {
+  it('keeps zero-based render pairings when a manifest row is malformed', async () => {
+    const id = 'partial-render-manifest'
+    deck(id, [0, 1, 2], false)
+    const first = join(renders(id), 'slide_0001.webp')
+    const second = join(renders(id), 'slide_0002.webp')
+    const third = join(renders(id), 'slide_0003.webp')
+    for (const path of [first, second, third]) writeFileSync(path, 'generated render')
+    writeFileSync(join(root, 'extracted', id, 'renders.json'), JSON.stringify({ renders: [
+      { slide_order: 0, render: 'renders/slide_0001.webp' },
+      null,
+      { slide_order: 1, render: 'renders/slide_0002.webp' },
+      { slide_order: 2, render: null },
+    ] }))
+
+    const items = (await archiveRenders(root)).filter((item) => item.presentationId === id)
+    expect(items).toMatchObject([{ slideOrder: 0, path: first }, { slideOrder: 1, path: second }])
   })
 })
 
