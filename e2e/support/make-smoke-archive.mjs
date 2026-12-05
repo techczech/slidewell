@@ -5,7 +5,7 @@ import { DatabaseSync } from 'node:sqlite'
 import { fileURLToPath } from 'node:url'
 import sharp from 'sharp'
 
-const output = fileURLToPath(new URL('../../out/upkeep-smoke/', import.meta.url))
+const output = process.argv[2] ?? fileURLToPath(new URL('../../out/upkeep-smoke/', import.meta.url))
 mkdirSync(output, { recursive: true })
 const archive = mkdtempSync(join(output, 'archive-'))
 const registry = join(archive, 'registry')
