@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { nextPreviewIndex } from '../../main/triage-logic'
 import { IDLE, adoptStatus, applySnapshot, failureMessage, importButtonLabel, importLine, isWorking, startClick, type ImportState } from '../../main/triage-import-progress'
 import type { TriageItem, TriageCounts } from '../../preload'
@@ -50,7 +50,6 @@ export function TriagePanel({ tab, onTab, onReview, onSettings, onChanged, onToa
   const stateFilter = tab === 'auto' ? 'undecided' : tab // the grid behind the counts; Auto sorting lists nothing
   const [sort, setSort] = useState<'scanned' | 'date-desc' | 'date-asc'>('scanned')
   const [apps, setApps] = useTickedApps() // the source apps ticked in the App menu (kept for the session)
-  const appsKey = apps.join('\u0000')
   const [groupByDate, setGroupByDate] = useState(false)
   const [scanning, setScanning] = useState(false)
   const [progress, setProgress] = useState('')
@@ -75,9 +74,20 @@ export function TriagePanel({ tab, onTab, onReview, onSettings, onChanged, onToa
 
   // grouping needs the list date-ordered so each day's items are contiguous
   const listSort = groupByDate && !sort.startsWith('date') ? 'date-desc' : sort
+  const filter = JSON.stringify([debq, stateFilter, listSort, apps])
+  const [pageFilter, setPageFilter] = useState(filter)
+  if (pageFilter !== filter) {
+    // Reset before effects can request the old page with the new filter.
+    setPageFilter(filter)
+    setPage(0)
+  }
+
+  const listGeneration = useRef(0)
   const refresh = useCallback(async () => {
+    const mine = ++listGeneration.current
     try {
       const r = await window.sw.triage.list(debq, stateFilter, listSort, PAGE, page * PAGE, apps.length ? apps : undefined)
+      if (mine !== listGeneration.current) return
       setItems(r.items)
       setCounts(r.counts)
       setHasMore(r.hasMore)
@@ -85,30 +95,33 @@ export function TriagePanel({ tab, onTab, onReview, onSettings, onChanged, onToa
     } catch {
       /* a mid-scan read may briefly lose to a write; the next tick retries */
     }
-  }, [debq, stateFilter, listSort, page, appsKey]) // eslint-disable-line react-hooks/exhaustive-deps
+  }, [debq, stateFilter, listSort, page, apps])
 
-  // a filter/search/sort change resets to the first page
-  useEffect(() => setPage(0), [debq, stateFilter, listSort, appsKey])
   // jump to the top of the grid when the page changes
   useEffect(() => {
     document.querySelector('.triage-scroll')?.scrollTo(0, 0)
   }, [page])
 
-  // Lazy load: as the scan streams progress, re-list (throttled) so rows appear as they land —
-  // the user sees continuous movement instead of a blank "scanning…".
-  const refreshRef = useRef(refresh)
+  // Scan notifications and actions that finish later must use the committed filter and page.
+  const refreshRef = useRef<typeof refresh | null>(null)
+  useLayoutEffect(() => {
+    refreshRef.current = refresh
+    return () => {
+      refreshRef.current = null
+      ++listGeneration.current
+    }
+  }, [refresh])
+
+  // Re-list as the scan streams progress, throttled so rows appear as they land.
   const lastTickRef = useRef(0)
   useEffect(() => {
-    refreshRef.current = refresh
-  }, [refresh])
-  useEffect(() => {
-    const offChanged = window.sw.triage.onChanged(() => void refreshRef.current())
+    const offChanged = window.sw.triage.onChanged(() => void refreshRef.current?.())
     const offProgress = window.sw.triage.onProgress((line) => {
       setProgress(line)
       const now = Date.now()
       if (now - lastTickRef.current > 600) {
         lastTickRef.current = now
-        void refreshRef.current()
+        void refreshRef.current?.()
       }
     })
     const offImport = window.sw.triage.onImportProgress((snap) => {
@@ -116,7 +129,7 @@ export function TriagePanel({ tab, onTab, onReview, onSettings, onChanged, onToa
       const now = Date.now()
       if (snap.phase !== 'working' || now - lastTickRef.current > 600) {
         lastTickRef.current = now
-        void refreshRef.current()
+        void refreshRef.current?.()
       }
     })
     void window.sw.triage.importStatus().then((st) => {
@@ -139,8 +152,8 @@ export function TriagePanel({ tab, onTab, onReview, onSettings, onChanged, onToa
     const r = await window.sw.triage.scan()
     setScanning(false)
     setProgress(r.ok ? `${r.indexed} new · ${r.total} media files` : 'scan failed')
-    await refresh()
-  }, [refresh])
+    await refreshRef.current?.()
+  }, [])
 
   const chooseFolder = useCallback(async () => {
     const p = await window.sw.settings.chooseScreenshotFolder()
@@ -150,26 +163,26 @@ export function TriagePanel({ tab, onTab, onReview, onSettings, onChanged, onToa
     const r = await window.sw.triage.scan()
     setScanning(false)
     setProgress(`${r.indexed} new · ${r.total} media files`)
-    await refresh()
-  }, [refresh])
+    await refreshRef.current?.()
+  }, [])
 
   const decide = useCallback(
     async (item: TriageItem, action: 'select' | 'exclude' | 'reset') => {
       const r = await window.sw.triage.decide(item.hash, action)
       if (r.refused) {
         onToast(r.refused)
-        await refresh()
+        await refreshRef.current?.()
         return
       }
       const newState = (r.state as TriageItem['state']) || 'undecided'
       setItems((prev) => prev.map((it) => (it.hash === item.hash ? { ...it, state: newState } : it)))
       // Counts come from the main process: it counts DISTINCT hashes per bucket, so two files with
       // identical content are one selection. Adjusting ±1 per path here overcounted that case.
-      await refresh()
+      await refreshRef.current?.()
       onToast(action === 'select' ? 'Selected' : action === 'exclude' ? 'Excluded' : 'Unselected')
       onChanged()
     },
-    [onChanged, onToast, refresh]
+    [onChanged, onToast]
   )
 
   // Lightbox decision: record it, then show the next card (unselect stays; last card stays). The
@@ -204,9 +217,9 @@ export function TriagePanel({ tab, onTab, onReview, onSettings, onChanged, onToa
     } catch (err) {
       setImpState({ phase: 'failed', message: failureMessage(err) })
     }
-    await refresh()
+    await refreshRef.current?.()
     onChanged()
-  }, [items, refresh, onChanged])
+  }, [items, onChanged])
 
   const paste = useCallback(async () => {
     const r = await window.sw.triage.paste()
@@ -396,7 +409,7 @@ export function TriagePanel({ tab, onTab, onReview, onSettings, onChanged, onToa
             </div>
           ) : (
             <>
-              {stateFilter === 'undecided' && <TriageAppBar ticked={apps} version={counts.undecided} onDecided={() => { void refresh(); onChanged() }} />}
+              {stateFilter === 'undecided' && <TriageAppBar ticked={apps} version={counts.undecided} onDecided={() => { void refreshRef.current?.(); onChanged() }} />}
               {items.length === 0 ? (
                 <div className="triage-empty">
                   <p>{scanning ? 'Scanning…' : counts.total === 0 ? 'Nothing scanned yet.' : `No ${stateFilter} items.`}</p>
