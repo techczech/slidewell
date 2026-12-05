@@ -102,6 +102,19 @@ describe('presentationJsonToOutline — tables, notes, sections', () => {
     expect(markdown).toContain(':::notes\nspeaker note\n:::')
   })
 
+  it('exports readable sections and preserves slide orders around malformed sections', () => {
+    const { markdown } = presentationJsonToOutline({ sections: [
+      { title: 'Before', slides: [{ order: 0 }] },
+      null,
+      { title: 'Broken', slides: true },
+      7,
+      [],
+      { title: 'After', slides: [{ order: 3 }] },
+    ] })
+
+    expect(markdown.match(/^#{2,3} .+$/gm)).toEqual(['## Before', '### Slide 1', '## After', '### Slide 4'])
+  })
+
   it('emits ## for each named section', () => {
     const doc = { version: '2.1', metadata: { title: 'D' }, sections: [
       { title: 'Alpha', slides: [{ order: 0, title: 's1', content: [] }] },

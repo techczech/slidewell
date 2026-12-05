@@ -160,7 +160,7 @@ function renderBlocks(content: Block[], assets: string[], ocrBySrc: Record<strin
 }
 
 export function presentationJsonToOutline(doc: unknown, opts: OutlineOpts = {}): OutlineResult {
-  const d = (doc ?? {}) as { metadata?: { title?: string }; sections?: Array<{ title?: string; slides?: Block[] }> }
+  const d = (doc ?? {}) as { metadata?: { title?: string }; sections?: unknown }
   const title = (opts.title || d.metadata?.title || 'Untitled').trim() || 'Untitled'
   const ocrBySrc = opts.ocrBySrc ?? {}
   const assets: string[] = []
@@ -169,10 +169,16 @@ export function presentationJsonToOutline(doc: unknown, opts: OutlineOpts = {}):
   parts.push(`---\ntitle: ${JSON.stringify(title)}\nauthor: ""\norigin: external\n---`)
   parts.push(`# ${title}`)
 
-  for (const section of d.sections ?? []) {
-    const st = (section.title ?? '').trim()
+  const sections: unknown[] = Array.isArray(d.sections) ? d.sections : []
+  for (const section of sections) {
+    if (!section || typeof section !== 'object' || Array.isArray(section)) continue
+    const { title: sectionTitle, slides } = section as { title?: unknown; slides?: unknown }
+    const sectionSlides = slides ?? []
+    if (!Array.isArray(sectionSlides)) continue
+    const st = typeof sectionTitle === 'string' ? sectionTitle.trim() : ''
     if (st) parts.push(`## ${st}`)
-    ;(section.slides ?? []).forEach((slide, i) => {
+    for (const [i, slide] of sectionSlides.entries()) {
+      if (!slide || typeof slide !== 'object' || Array.isArray(slide)) continue
       const s = slide as { order?: number; title?: string; notes?: string; content?: Block[] }
       const order = typeof s.order === 'number' ? s.order : i
       const content = s.content ?? []
@@ -192,7 +198,7 @@ export function presentationJsonToOutline(doc: unknown, opts: OutlineOpts = {}):
       const notes = (s.notes ?? '').trim()
       if (notes) chunks.push(`:::notes\n${notes}\n:::`)
       parts.push(chunks.join('\n\n'))
-    })
+    }
   }
 
   const seen = new Set<string>()
