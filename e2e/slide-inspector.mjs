@@ -40,6 +40,8 @@ try {
   const win = await app.firstWindow({ timeout: 20000 })
   win.setDefaultTimeout(10000)
   await win.waitForLoadState('domcontentloaded')
+  const pageErrors = []
+  win.on('pageerror', (error) => pageErrors.push(error.message))
   await app.evaluate(({ BrowserWindow, ipcMain }) => {
     const { ipc } = BrowserWindow.getAllWindows()[0].webContents
     const gates = []
@@ -55,7 +57,9 @@ try {
         const reply = await readDetail(event, deck, order)
         if (gate) {
           gate.arrive(reply)
-          await gate.held
+          const outcome = await gate.held
+          if (outcome === 'missing') return channel === 'archive:slide-structure' ? null : []
+          if (outcome === 'error') throw new Error('Fixture slide detail read failed')
         }
         return reply
       })
@@ -86,10 +90,10 @@ try {
       })
     })
   }, key)
-  const release = async (key) => {
-    await app.evaluate((_electron, id) => {
-      globalThis.slideTestGates.find((g) => g.key === id).release()
-    }, key)
+  const release = async (key, outcome) => {
+    await app.evaluate((_electron, { key, outcome }) => {
+      globalThis.slideTestGates.find((g) => g.key === key).release(outcome)
+    }, { key, outcome })
     await win.evaluate(async () => {
       // An IPC round trip followed by paint lets the released reply reach the UI.
       await window.sw.archive.available()
@@ -129,6 +133,46 @@ try {
   await release('a-json')
   check('Late A reads leave B title visible', await title.textContent(), b.title)
   check('Late A JSON leaves B JSON visible', await json.textContent(), b.json)
+
+  await hold('stale-json-error', 'json', a)
+  await hold('stale-assets-error', 'assets', a)
+  await card(a).click()
+  await waitForHeld('stale-json-error')
+  await waitForHeld('stale-assets-error')
+  await card(b).click()
+  await waitForDetails(b)
+  await release('stale-assets-error', 'error')
+  await release('stale-json-error', 'error')
+  check('Late A errors leave B JSON visible', await json.textContent(), b.json)
+  check('Late A errors leave B asset URLs visible', await assetUrls(), [assetUrl(b)])
+
+  const hasStatus = async (message) =>
+    (await sidebar.getByRole('status').allTextContents()).includes(message)
+  for (const outcome of ['missing', 'error']) {
+    await card(a).click()
+    await waitForDetails(a)
+    await hold(`current-json-${outcome}`, 'json', b)
+    await card(b).click()
+    await waitForHeld(`current-json-${outcome}`)
+    check('B JSON is loading while its read is held', await hasStatus('Loading slide JSON…'), true)
+    check('A JSON is cleared while B JSON is loading', await json.count(), 0)
+    await release(`current-json-${outcome}`, outcome)
+    check(`B JSON ${outcome} reply settles as unavailable`, await hasStatus('Slide JSON unavailable.'), true)
+    check(`B asset URLs survive B JSON ${outcome}`, await assetUrls(), [assetUrl(b)])
+
+    await card(a).click()
+    await waitForDetails(a)
+    await hold(`current-assets-${outcome}`, 'assets', b)
+    await card(b).click()
+    await waitForHeld(`current-assets-${outcome}`)
+    check('B assets are loading while their read is held', await hasStatus('Loading image assets…'), true)
+    check('A asset URLs are cleared while B assets are loading', await assetUrls(), [])
+    await release(`current-assets-${outcome}`, outcome)
+    const message = outcome === 'error' ? 'Image assets unavailable.' : 'No image assets available.'
+    check(`B asset ${outcome} reply settles with status`, await hasStatus(message), true)
+    check(`B JSON survives B asset ${outcome}`, await json.textContent(), b.json)
+  }
+  check('Slide detail rejections are handled', pageErrors.filter((error) => error.includes('Fixture slide detail read failed')), [])
 } finally {
   await app.close()
 }
