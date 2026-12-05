@@ -97,13 +97,13 @@ describe('slideStructure', () => {
     const extracted = join(root, 'extracted', id)
     mkdirSync(extracted, { recursive: true })
     const slide = { order: 0, title: 'Earlier numbered slide', blocks: [{ type: 'image', src: 'fixture.png' }] }
-    const doc = { sections: [null, { slides: true }, { slides: [slide] }, { slides: [] }] }
+    const doc = { sections: [null, { slides: true }, 7, [], { slides: [slide] }, { slides: [] }, { title: 'Title only' }] }
     writeFileSync(join(extracted, 'presentation.json'), JSON.stringify(doc))
     writeFileSync(join(extracted, 'fixture.png'), 'generated image')
 
     expect(JSON.parse(slideStructure(root, id, 0) ?? '{}')).toEqual(slide)
     expect(slideImages(root, id, 0)).toEqual([{ src: 'fixture.png', absPath: join(extracted, 'fixture.png') }])
-    expect(deckDetail(root, join(root, 'cache'), id)).toMatchObject({ slideCount: 1 })
+    expect(deckDetail(root, join(root, 'cache'), id)).toMatchObject({ slideCount: 1, sectionCount: 3 })
   })
 
   it('returns no structure or images for a missing order in a numbered deck', () => {
