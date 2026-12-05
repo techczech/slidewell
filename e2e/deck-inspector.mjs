@@ -24,6 +24,7 @@ const app = await launchHidden(userData, join(work, 'home'), { isolatePreference
 const failures = []
 try {
   const win = await app.firstWindow({ timeout: 20000 })
+  win.setDefaultTimeout(10000)
   await win.waitForLoadState('domcontentloaded')
   await app.evaluate(({ BrowserWindow, ipcMain }) => {
     const { ipc } = BrowserWindow.getAllWindows()[0].webContents
@@ -41,7 +42,9 @@ try {
       const detail = await readDetail(event, pid)
       if (gate) {
         gate.arrive(detail?.title ?? null)
-        await gate.held
+        const result = await gate.held
+        if (result === 'missing') return null
+        if (result === 'error') throw new Error('Fixture detail read failed')
       }
       return detail
     })
@@ -73,16 +76,22 @@ try {
     }, { key, pid: deck.id })
   }
   const waitForHeldDetail = async (key, deck) => {
-    const reply = await app.evaluate((_electron, key) => globalThis.deckTest.gates.get(key).arrived, key)
-    assert.equal(reply, deck.title, 'The held reply contains the real fixture metadata')
+    const reply = await app.evaluate((_electron, key) => {
+      const gate = globalThis.deckTest.gates.get(key)
+      const timer = setTimeout(() => gate.arrive('No detail request reached the gate'), 10000)
+      return gate.arrived.finally(() => clearTimeout(timer))
+    }, key)
+    assert.equal(reply, deck.title, `Held detail (${key}) contains the real fixture metadata`)
   }
   const flush = () => win.evaluate(async () => {
     // Another IPC round-trip followed by paint lets the renderer process the released reply.
     await window.sw.archive.available()
     await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)))
   })
-  const release = async (key) => {
-    await app.evaluate((_electron, key) => globalThis.deckTest.gates.get(key).release(), key)
+  const release = async (key, result) => {
+    await app.evaluate((_electron, { key, result }) => {
+      globalThis.deckTest.gates.get(key).release(result)
+    }, { key, result })
     await flush()
   }
   const check = (name, actual, expected) => {
@@ -95,6 +104,22 @@ try {
   }
   const sidebarTitle = () => title.count().then((count) => count ? title.textContent() : null)
   const enabled = async (button) => (await button.count()) > 0 && await button.isEnabled()
+  const close = sidebar.locator('.deck-sidebar-head button')
+  const checkInactive = async (name, deck, status) => {
+    check(name, {
+      title: await sidebarTitle(),
+      status: (await sidebar.getByRole('status').allTextContents()).join(''),
+      seeAll: await enabled(seeAll),
+      reveal: await enabled(reveal)
+    }, { title: deck.title, status, seeAll: false, reveal: false })
+  }
+  const pending = 'Loading presentation details…'
+  const unavailable = 'Presentation details unavailable.'
+  const revealPaths = async () => {
+    const urls = await app.evaluate(() => globalThis.deckTest.reveals)
+    return urls.map((url) => url && Buffer.from(new URL(url).pathname.slice(1), 'base64url')
+      .toString().split('/').slice(-3).join('/'))
+  }
 
   await openPresentations()
   await hold('late-a', a)
@@ -123,13 +148,72 @@ try {
     await reveal.click()
     await flush()
   }
-  const revealCalls = await app.evaluate(() => globalThis.deckTest.reveals)
   check('While B is pending, actions are disabled', { offerSeeAll, offerReveal },
     { offerSeeAll: false, offerReveal: false })
-  check('While B is pending, Reveal targets no file', revealCalls.map((url) =>
-    Buffer.from(new URL(url).pathname.slice(1), 'base64url').toString().split('/').slice(-3).join('/')), [])
+  check('While B is pending, Reveal targets no file', await revealPaths(), [])
   await release('pending-b')
   await waitForDetail(b)
+  const earlierReveals = (await revealPaths()).length
+  await reveal.click()
+  await flush()
+  check('When B is ready, Reveal targets B', (await revealPaths()).slice(earlierReveals),
+    ['smoke-deck-2/renders/slide_0001.webp'])
+
+  // A missing or rejected reply must clear the previous deck's actions.
+  for (const result of ['missing', 'error']) {
+    await card(a).click()
+    await waitForDetail(a)
+    await hold(result, b)
+    await card(b).click()
+    await waitForHeldDetail(result, b)
+    await release(result, result)
+    await checkInactive(`B is unavailable after detail returns ${result === 'missing' ? 'null' : 'an error'}`, b, unavailable)
+    await close.click()
+    await card(b).click()
+    await waitForDetail(b)
+    check(`B recovers on reopen after a ${result} reply`, await enabled(seeAll), true)
+  }
+
+  // Returning to A before the first A reply arrives must wait for the new A reply.
+  await hold('first-a', a)
+  await card(a).click()
+  await waitForHeldDetail('first-a', a)
+  await hold('rapid-b', b)
+  await card(b).click()
+  await waitForHeldDetail('rapid-b', b)
+  await hold('latest-a', a)
+  await card(a).click()
+  await waitForHeldDetail('latest-a', a)
+  await release('first-a')
+  await checkInactive('A → B → A ignores the first A reply', a, pending)
+  await release('latest-a')
+  await waitForDetail(a)
+  await release('rapid-b')
+  check('Late B leaves the latest A detail ready', { title: await sidebarTitle(), ready: await enabled(seeAll) },
+    { title: a.title, ready: true })
+
+  for (const exit of ['close', 'leave Presentations']) {
+    await hold(exit, b)
+    await card(b).click()
+    await waitForHeldDetail(exit, b)
+    if (exit === 'close') {
+      await close.click()
+    } else {
+      await win.getByRole('tablist', { name: 'Content type' }).getByText('Slides', { exact: true }).click()
+    }
+    await sidebar.waitFor({ state: 'hidden' })
+    if (exit !== 'close') await openPresentations()
+    await hold('reopen', b)
+    await card(b).click()
+    await waitForHeldDetail('reopen', b)
+    await release(exit)
+    await checkInactive(`Reopening after ${exit} ignores the closed request`, b, pending)
+    await release('reopen')
+    await waitForDetail(b)
+    // Each iteration starts from A ready, so clicking B starts a fresh request.
+    await card(a).click()
+    await waitForDetail(a)
+  }
 } finally {
   await app.close()
 }
