@@ -317,17 +317,25 @@ export function loadUndecided(wellRoot: string, dataless: (abs: string) => boole
  * throwaway_since is backfilled from proposed_at for existing throwaway proposals.
  */
 export function migrateProposalColumns(db: DatabaseSync): void {
-  const cols = new Set((db.prepare("SELECT name FROM pragma_table_info('sorter_proposals')").all() as Array<{ name: string }>).map((c) => c.name))
-  if (!cols.has('throwaway_since')) {
-    db.exec('ALTER TABLE sorter_proposals ADD COLUMN throwaway_since TEXT')
-    db.exec("UPDATE sorter_proposals SET throwaway_since = proposed_at WHERE proposal = 'throwaway'")
+  const columns = ['throwaway_since', 'answered_at', 'answer', 'decided_by', 'decided_model', 'run_id', 'answered_picture']
+  const present = () => new Set((db.prepare("SELECT name FROM pragma_table_info('sorter_proposals')").all() as Array<{ name: string }>).map((c) => c.name))
+  const initial = present()
+  if (columns.every((name) => initial.has(name))) return
+
+  db.exec('BEGIN IMMEDIATE')
+  try {
+    const existing = present()
+    for (const name of columns) {
+      if (!existing.has(name)) db.exec(`ALTER TABLE sorter_proposals ADD COLUMN ${name} TEXT`)
+    }
+    if (!existing.has('throwaway_since')) {
+      db.exec("UPDATE sorter_proposals SET throwaway_since = proposed_at WHERE proposal = 'throwaway'")
+    }
+    db.exec('COMMIT')
+  } catch (error) {
+    db.exec('ROLLBACK')
+    throw error
   }
-  if (!cols.has('answered_at')) db.exec('ALTER TABLE sorter_proposals ADD COLUMN answered_at TEXT')
-  if (!cols.has('answer')) db.exec('ALTER TABLE sorter_proposals ADD COLUMN answer TEXT')
-  if (!cols.has('decided_by')) db.exec('ALTER TABLE sorter_proposals ADD COLUMN decided_by TEXT')
-  if (!cols.has('decided_model')) db.exec('ALTER TABLE sorter_proposals ADD COLUMN decided_model TEXT')
-  if (!cols.has('run_id')) db.exec('ALTER TABLE sorter_proposals ADD COLUMN run_id TEXT')
-  if (!cols.has('answered_picture')) db.exec('ALTER TABLE sorter_proposals ADD COLUMN answered_picture TEXT')
 }
 
 const answersTableSql = (name: string): string => `
@@ -498,7 +506,8 @@ export class SorterStore {
          reason = excluded.reason, rule = excluded.rule, sorter_version = excluded.sorter_version, model_id = excluded.model_id, proposed_at = excluded.proposed_at,
          decided_by = excluded.decided_by, decided_model = excluded.decided_model, run_id = excluded.run_id,
          throwaway_since = CASE WHEN excluded.proposal != 'throwaway' THEN NULL
-                                WHEN sorter_proposals.proposal = 'throwaway' AND sorter_proposals.throwaway_since IS NOT NULL THEN sorter_proposals.throwaway_since
+                                WHEN sorter_proposals.proposal = 'throwaway'
+                                  THEN COALESCE(sorter_proposals.throwaway_since, sorter_proposals.proposed_at)
                                 ELSE excluded.proposed_at END`
     )
     this.db.exec('BEGIN IMMEDIATE')
