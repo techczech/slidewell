@@ -58,7 +58,7 @@ function rig(scan: { archive: (root: string) => Promise<IndexItem[]>; well?: () 
 }
 
 describe('archive switch while enumerating and indexing', () => {
-  it('keeps the previous index and its change history if the new archive root cannot be saved', () => {
+  it.each(['ABORT', 'ROLLBACK'])('preserves the previous index and SQLite cause on RAISE(%s)', (action) => {
     const [indexed, failed] = slides(A, 'previous-talk', 2)
     const well = { id: 'well:example', kind: 'well-image' as const, path: join(dir, 'well.webp'), size: 12, mtimeMs: 2 }
     store.useArchiveRoot(A)
@@ -73,13 +73,20 @@ describe('archive switch while enumerating and indexing', () => {
       const fingerprints = store.fingerprints()
       db.exec(`CREATE TRIGGER refuse_archive_root BEFORE UPDATE ON meta
         WHEN NEW.key = 'slide_archive_root'
-        BEGIN SELECT RAISE(ABORT, 'test refuses archive root'); END`)
+        BEGIN SELECT RAISE(${action}, 'test refuses archive root'); END`)
 
-      expect(() => store.useArchiveRoot(B)).toThrow('test refuses archive root')
+      let refusal: unknown
+      try {
+        store.useArchiveRoot(B)
+      } catch (error) {
+        refusal = error
+      }
       expect(store.meta().slide_archive_root).toBe(A)
       expect(store.fingerprints()).toEqual(fingerprints)
       expect(store.get(indexed.id)?.vector).toEqual(Float32Array.from([1, 0]))
       expect(history()).toEqual(before)
+      expect(refusal).toBeInstanceOf(Error)
+      expect(refusal).toHaveProperty('message', 'test refuses archive root')
     } finally {
       db.close()
     }
