@@ -583,6 +583,61 @@ try {
   await fake(() => { Object.assign(window.__fake.sorter, { rulesChangedSinceTest: false, canRunUnattended: true }); window.__fake.push() })
   await page.waitForFunction(() => !document.querySelector('.as-rules-changed'))
 
+  // A bridge rejection has no structured result. Observe it separately from the refusal returned by main.
+  const sortNowButton = page.getByRole('button', { name: 'Sort now', exact: true })
+  const sortNowResult = page.locator('.as-sort .sorter-cloud-result')
+  for (const { service, bridge, refusal, refusalText, failureText } of [
+    {
+      service: false,
+      bridge: ['sorter', 'sort'],
+      refusal: { ok: false, error: 'The sorter is already running.' },
+      refusalText: 'The sorter is already running.',
+      failureText: 'Sorting on this Mac could not finish. Press Sort now to try again.'
+    },
+    {
+      service: true,
+      bridge: ['cloud', 'prepare'],
+      refusal: { blocked: 'offline', local: { ok: true, message: 'Sorted on this Mac.' }, message: 'The service is offline.' },
+      refusalText: 'Sorted on this Mac. The service is offline.',
+      failureText: 'Could not prepare screenshots for the service. Press Sort now to try again.'
+    }
+  ]) {
+    const route = bridge.join('.')
+    const marker = `Invented rejection from ${route}`
+    await fake(({ service, bridge, refusal }) => {
+      const [namespace, method] = bridge
+      window.__fake.cloud.settings.enabled = service
+      window.__fake.push()
+      window.__fake.originalSortNowBridge = window.sw[namespace][method]
+      window.sw[namespace][method] = async () => refusal
+    }, { service, bridge, refusal })
+    await sortNowButton.click()
+    await sortNowResult.filter({ hasText: refusalText }).waitFor()
+    check(`Sort now shows the structured ${route} refusal`, (await sortNowResult.innerText()) === refusalText)
+
+    await fake(({ bridge, marker }) => {
+      const [namespace, method] = bridge
+      window.__fake.sortNowRejection = null
+      window.addEventListener('unhandledrejection', (event) => {
+        if (event.reason?.message !== marker) return
+        window.__fake.sortNowRejection = marker
+        event.preventDefault() // Record this injected rejection without suppressing unrelated page errors.
+      })
+      window.sw[namespace][method] = async () => { throw new Error(marker) }
+    }, { bridge, marker })
+    await sortNowButton.click()
+    await page.waitForFunction(({ marker, failureText }) =>
+      window.__fake.sortNowRejection === marker || document.querySelector('.as-sort .sorter-cloud-result')?.textContent === failureText,
+    { marker, failureText }, { timeout: 3000 })
+    const visible = (await sortNowResult.allTextContents())[0]
+    const escaped = await fake(() => window.__fake.sortNowRejection)
+    check(`Sort now shows feedback when ${route} rejects`, visible === failureText && escaped === null,
+      `status: ${visible ?? '(absent)'} | unhandled rejection: ${escaped ?? '(none)'}`)
+    await fake(([namespace, method]) => {
+      window.sw[namespace][method] = window.__fake.originalSortNowBridge
+    }, bridge)
+  }
+
   // --- the round of ten (ticket 24); the page has 12 unsure screenshots (?reviewUnsure=6) ---
   const roundAnswers = () => page.locator('.tr-list li').evaluateAll((l) => l.map((e) => e.dataset.answer))
   const needNow = () => fake(() => window.sw.review.overview({ queue: 1, sample: 0 }).then((o) => o.needALook))
