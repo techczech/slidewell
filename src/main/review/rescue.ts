@@ -25,7 +25,7 @@
  * counted ones too) against the snapshot the token was built from, then makes the same writes as
  * Triage's reset plus clearing the answer mark; all or nothing. No file and no well record is touched.
  */
-import { binToken } from './piles'
+import { checkedReviewWell, reviewWellToken, type ReviewWell } from './well-identity'
 import { pictureChooser, type PictureDeps, type PictureState } from './picture'
 import { readReviewRows, type ReviewRow } from './store'
 import { resetReviewAnswers, type AnswerSnapshot } from '../triage'
@@ -104,11 +104,11 @@ export function kindOf(r: ReviewRow): BlindKind | null {
 }
 
 export function blindRescue(deps: RescueDeps): { findBlind: (since: string) => BlindAnswers; rescue: (token: string, since?: string) => RescueResult } {
-  const found = (from: string): Found[] => {
+  const found = (root: string, from: string): Found[] => {
     const t0 = since(from)
-    const choose = pictureChooser(deps)
+    const choose = pictureChooser({ ...deps, wellRoot: () => root })
     const out: Array<Found & { t: number }> = []
-    for (const r of readReviewRows(deps.wellRoot())) {
+    for (const r of readReviewRows(root)) {
       const t = r.answeredAt ? Date.parse(r.answeredAt) : NaN
       if (!Number.isFinite(t) || t < t0) continue
       const kind = kindOf(r)
@@ -122,7 +122,7 @@ export function blindRescue(deps: RescueDeps): { findBlind: (since: string) => B
     }
     return out.sort((a, b) => b.t - a.t || (a.hash < b.hash ? -1 : 1))
   }
-  const summary = (f: Found[]): BlindAnswers => {
+  const summary = (well: ReviewWell | undefined, f: Found[]): BlindAnswers => {
     const n = (k: BlindKind): number => f.filter((x) => x.kind === k).length
     return {
       thrownAway: n('thrownAway'),
@@ -132,18 +132,23 @@ export function blindRescue(deps: RescueDeps): { findBlind: (since: string) => B
       hashes: f.map((x) => x.hash),
       resettable: f.filter(putBack).map((x) => x.hash),
       items: f.map((x) => ({ hash: x.hash, filename: x.filename, kind: x.kind, answer: x.snap.answer.answer as 'keep' | 'throwaway', picture: x.picture, recorded: x.recorded, putBack: putBack(x) })),
-      token: tokenOf(f)
+      token: reviewWellToken(well, 'blind-answers', snapshotOf(f)) ?? ''
     }
   }
   return {
-    findBlind: (from) => summary(found(from)),
+    findBlind: (from) => {
+      const root = deps.wellRoot()
+      return summary(checkedReviewWell(root), found(root, from))
+    },
     rescue: (token, from = BLIND_SINCE_DEFAULT) => {
       if (deps.inQueue && !deps.inQueue()) throw new Error('review: rescue runs only inside the service queue')
-      const f = found(from)
-      if (typeof token !== 'string' || summary(f).token !== token) return { ok: false, reset: 0, hashes: [], error: CHANGED }
+      const root = deps.wellRoot()
+      const well = checkedReviewWell(root)
+      const f = found(root, from)
+      if (!token || summary(well, f).token !== token) return { ok: false, reset: 0, hashes: [], error: CHANGED }
       if (!f.some(putBack)) return { ok: true, reset: 0, hashes: [] }
       // the whole confirmed set goes in: the counted ones are checked against the snapshot too
-      const r = resetReviewAnswers(deps.wellRoot(), f.map((x) => ({ ...x.snap, reset: putBack(x) })))
+      const r = resetReviewAnswers(root, f.map((x) => ({ ...x.snap, reset: putBack(x) })))
       if (r.changed.length) return { ok: false, reset: 0, hashes: [], error: CHANGED }
       let retrain: Promise<unknown> | undefined
       try {
@@ -160,5 +165,5 @@ export function blindRescue(deps: RescueDeps): { findBlind: (since: string) => B
 
 export const CHANGED = 'Something changed since you looked; check the list again.'
 /** Per item: kind, hash, and the decision and answer it stands on, so any re-answer or re-import changes the token. */
-const tokenOf = (f: Found[]): string => binToken(f.map((x) => [x.kind, x.hash, x.snap.decision.decidedAt ?? '', x.snap.answer.answeredAt, x.snap.decision.wellId ?? ''].join(':')))
+const snapshotOf = (f: Found[]): string[] => f.map((x) => [x.kind, x.hash, x.snap.decision.decidedAt ?? '', x.snap.answer.answeredAt, x.snap.decision.wellId ?? ''].join(':'))
 const putBack = (x: Found): boolean => x.kind === 'thrownAway' || x.kind === 'keptNotImported'

@@ -16,17 +16,18 @@
  * Teaching the sorter (ticket 22) adds reads only: teachQueue() (the doubtful screenshots he has not
  * decided, least sure first) and the same order for the overview's queue. A teaching answer is act().
  */
-import { existsSync, realpathSync, statSync } from 'node:fs'
+import { existsSync } from 'node:fs'
 import { join } from 'node:path'
 import { pictureChooser, type PictureChoice, type PictureState } from './picture'
 
 const SHOWN: ReadonlySet<string> = new Set<PictureState>(['ok', 'not-downloaded', 'missing', 'none'])
 import type { ReviewActResult, ReviewAnswersSince, ReviewDownloadProgress, ReviewDownloadResult, ReviewBlindAnswers, ReviewCard, ReviewOverview, ReviewPage, ReviewPiles, ReviewRescueResult, ReviewRescueRetrain, ReviewRetrainAsked, ReviewUndoResult, EmptyBinResult, TeachQueue } from '../../preload'
 import { blindRescue, BLIND_SINCE_DEFAULT, kindOf } from './rescue'
-import { binToken, CARDS_MAX, compareKeys, HASH, inSure, keysetPage, parseSure, pileKey, pileOf, planAction, summarise, teachKey, BIN_AFTER_DAYS, type PileKey, type SureRange, type PileView, type ReviewAction } from './piles'
+import { CARDS_MAX, compareKeys, HASH, inSure, keysetPage, parseSure, pileKey, pileOf, planAction, summarise, teachKey, BIN_AFTER_DAYS, type PileKey, type SureRange, type PileView, type ReviewAction } from './piles'
 import { newestFirst, readReviewRows, timeOf, type ReviewRow } from './store'
 import { putTriageDecision, promoteTriageHashes, setTriageOffline, writeEmptiedMarkers, type PromoteResult, type TriageDecisionRow } from '../triage'
 import { downloadTargets, type DownloadLoopDeps, type DownloadTarget } from './download'
+import { checkedReviewWell, reviewWellToken, sameReviewWell, type ReviewWell } from './well-identity'
 import { NotOnMacCache } from './not-on-mac-cache'
 import { SorterStore } from '../sorter/store'
 import { SORTER_VERSION } from '../sorter/decide'
@@ -73,9 +74,8 @@ type Scope = { sure?: SureRange; notOnMac?: boolean }
 type Choose = (hash: string, copies: ReviewRow['copies']) => PictureChoice
 
 type Item = { row: ReviewRow; view: PileView }
-type UndoWell = { path: string; device: bigint; inode: bigint }
 type UndoEntry = {
-  well: UndoWell
+  well: ReviewWell
   /** Unique per act in this run of the app: the renderer matches an undo to its act by this, never by hash. */
   id: number
   hash: string
@@ -84,17 +84,6 @@ type UndoEntry = {
 }
 
 const UNDO_DEPTH = 50
-
-function checkedUndoWell(root: string): UndoWell | undefined {
-  try {
-    const path = realpathSync.native(root)
-    const db = statSync(join(path, 'triage.db'), { bigint: true })
-    if (db.isFile()) return { path, device: db.dev, inode: db.ino }
-  } catch {
-    return undefined
-  }
-  return undefined
-}
 
 /** The words for a retrain that broke without saying why (as the teaching round says it). */
 const RETRAIN_FAILED = 'The sorter could not retrain just now.'
@@ -320,6 +309,7 @@ export class ReviewService {
       const sure = this.sureOf(opts.sure)
       const notOnMac = this.cloudOf(opts.notOnMac)
       const choose = this.chooser()
+      const well = checkedReviewWell(this.deps.wellRoot())
       const read = this.items()
       const items = await this.scoped({ sure, notOnMac }, choose, read)
       const h = this.head(items)
@@ -332,7 +322,7 @@ export class ReviewService {
       // range, in the Not on this Mac view, or with screenshots left out of the Bin carries none.
       const binNow = this.pileItems(items, 'bin').map((i) => i.row.hash)
       const whole = sure || notOnMac ? null : this.pileItems(read, 'bin').length === binNow.length
-      const token = whole ? binToken(binNow) : null
+      const token = whole ? reviewWellToken(well, 'empty-bin', binNow) : null
       return {
         needALook: h.needALook,
         confidentTotal: h.kept + h.throwaway,
@@ -463,7 +453,7 @@ export class ReviewService {
       const plan = planAction(it.view, action, this.now())
       if (plan.kind !== 'decide') return { ok: plan.kind === 'noop', hash, message: plan.reason, pile: it.view.pile as ReviewCard['pile'] }
       const root = this.deps.wellRoot()
-      const undoWell = checkedUndoWell(root)
+      const undoWell = checkedReviewWell(root)
       const d = it.row.decision
       const prior: TriageDecisionRow | null = d ? { state: d.state, decidedAt: d.decidedAt, wellId: d.wellId } : null
       const priorAnswer = it.row.answer ? { answer: it.row.answer, answeredAt: it.row.answeredAt ?? '', picture: it.row.answeredPicture } : null
@@ -495,8 +485,8 @@ export class ReviewService {
   private availableUndo(): UndoEntry | undefined {
     const entry = this.undoStack[this.undoStack.length - 1]
     if (!entry) return undefined
-    const current = checkedUndoWell(this.deps.wellRoot())
-    if (current?.path === entry.well.path && current.device === entry.well.device && current.inode === entry.well.inode) {
+    const current = checkedReviewWell(this.deps.wellRoot())
+    if (sameReviewWell(current, entry.well)) {
       return entry
     }
     return undefined
@@ -574,11 +564,12 @@ export class ReviewService {
    */
   rescueBlind(token: string, since: string = BLIND_SINCE_DEFAULT): Promise<ReviewRescueResult> {
     return this.serial(() => {
+      const well = checkedReviewWell(this.deps.wellRoot())
       this.migrate()
       const r = this.rescuer().rescue(token, since)
       if (r.ok && r.reset) {
         const back = new Set(r.hashes)
-        this.undoStack = this.undoStack.filter((u) => !back.has(u.hash))
+        this.undoStack = this.undoStack.filter((u) => !sameReviewWell(u.well, well) || !back.has(u.hash))
         this.deps.changed?.()
       }
       if (r.retrain) {
@@ -624,15 +615,18 @@ export class ReviewService {
 
   emptyBin(token: string): Promise<EmptyBinResult> {
     return this.serial(async () => {
+      const root = this.deps.wellRoot()
+      const well = checkedReviewWell(root)
       const bin = this.items().filter((i) => i.view.pile === 'bin')
-      if (typeof token !== 'string' || binToken(bin.map((i) => i.row.hash)) !== token) {
+      const current = reviewWellToken(well, 'empty-bin', bin.map((i) => i.row.hash))
+      if (current === null || current !== token) {
         return { ok: false, emptied: 0, changed: 0, message: 'The Bin changed since you looked; nothing was emptied.' }
       }
       if (!bin.length) return { ok: true, emptied: 0, changed: 0, message: 'The Bin is already empty.' }
       const snapshot = bin.map((i) => ({ hash: i.row.hash, decision: i.row.decision ? { state: i.row.decision.state, decidedAt: i.row.decision.decidedAt, wellId: i.row.decision.wellId } : null }))
-      const r = writeEmptiedMarkers(this.deps.wellRoot(), snapshot, this.now())
+      const r = writeEmptiedMarkers(root, snapshot, this.now())
       const gone = new Set(r.emptied)
-      this.undoStack = this.undoStack.filter((u) => !gone.has(u.hash)) // an emptied item cannot be undone
+      this.undoStack = this.undoStack.filter((u) => !sameReviewWell(u.well, well) || !gone.has(u.hash)) // an emptied item cannot be undone
       this.deps.changed?.()
       const n = r.emptied.length
       const left = r.changed.length
