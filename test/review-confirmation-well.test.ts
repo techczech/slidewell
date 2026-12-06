@@ -80,23 +80,30 @@ it('requires a new confirmation after replacing the well at the same path', asyn
   expect(await getTriageDecision(parked, hash)).toMatchObject({ state: 'excluded', decidedAt: at })
 })
 
-it.each(['Empty Bin', 'rescue blind answers'] as const)('valid %s leaves an Undo for the same hash in another well', async action => {
+it.each(['Empty Bin', 'rescue blind answers'] as const)('valid %s expires only the active well’s Undo for the same hash', async action => {
   const first = await seedWell(false)
-  const other = await seedWell()
+  const other = await seedWell(false)
   let current = first
+  let now = Date.parse(at)
   const svc = new ReviewService({
     wellRoot: () => current, archiveRoot: () => current, sourceRoot: () => null,
-    thumbUrl: () => null, now: () => Date.parse('2026-12-02T10:00:00.000Z')
+    thumbUrl: () => null, now: () => now
   })
   const previous = await svc.act(hash, 'throwaway')
   expect(previous.ok).toBe(true)
 
   current = other
+  expect((await svc.act(hash, 'throwaway')).ok).toBe(true)
+  now = Date.parse('2026-12-02T10:00:00.000Z')
+  expect((await svc.overview()).canUndo).toBe(true)
   const outcome = action === 'Empty Bin'
     ? await svc.emptyBin((await svc.piles()).bin.token!)
     : await svc.rescueBlind((await svc.blindAnswers()).token)
   expect(outcome.ok).toBe(true)
   const otherAfter = await getTriageDecision(other, hash)
+  if (action === 'Empty Bin') expect(otherAfter).toMatchObject({ state: 'emptied' })
+  else expect(otherAfter).toBeNull()
+  expect((await svc.overview()).canUndo).toBe(false)
 
   current = first
   expect((await svc.overview()).canUndo).toBe(true)
