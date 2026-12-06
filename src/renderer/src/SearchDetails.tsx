@@ -338,15 +338,24 @@ export function SlideInspector({
 }): JSX.Element {
   const isSlide = hit.kind === 'slide'
   const kindLabel = hit.kind === 'slide' ? 'slide' : hit.kind === 'well-image' ? 'well image' : hit.kind === 'archive-image' ? 'embedded image' : 'OCR text'
-  const [json, setJson] = useState<string | null>(null)
-  const [assets, setAssets] = useState<Array<{ thumbUrl: string | null }>>([])
-  useEffect(() => {
-    setJson(null)
-    setAssets([])
-    if (isSlide) {
-      void window.sw.archive.slideStructure(hit.deck, hit.slideOrder).then(setJson)
-      void window.sw.archive.slideImages(hit.deck, hit.slideOrder).then(setAssets)
+  const [json, setJson] = useState<string | null>()
+  const [assets, setAssets] = useState<Array<{ thumbUrl: string | null }> | null>()
+  useLayoutEffect(() => {
+    // Clear the previous slide's details before the new title and details can paint.
+    setJson(undefined)
+    setAssets(undefined)
+    let current = true
+    const publishJson = (reply: string | null): void => {
+      if (current) setJson(reply)
     }
+    const publishAssets = (reply: Array<{ thumbUrl: string | null }> | null): void => {
+      if (current) setAssets(reply)
+    }
+    if (isSlide) {
+      void window.sw.archive.slideStructure(hit.deck, hit.slideOrder).then(publishJson, () => publishJson(null))
+      void window.sw.archive.slideImages(hit.deck, hit.slideOrder).then(publishAssets, () => publishAssets(null))
+    }
+    return () => { current = false }
   }, [hit, isSlide])
   const rows: [string, string][] = [
     ['Presentation', hit.deckTitle || hit.deck || '—'],
@@ -418,23 +427,29 @@ export function SlideInspector({
             </div>
           </>
         )}
-        {isSlide && assets.length > 0 && (
-          <>
-            <div className="inspector-section">Image assets ({assets.length})</div>
-            <div className="inspector-assets">
-              {assets.map(
-                (a, i) =>
-                  a.thumbUrl && (
-                    <img key={i} className="inspector-asset" src={a.thumbUrl} alt="" loading="lazy" onError={(e) => (e.currentTarget.style.display = 'none')} />
-                  )
-              )}
-            </div>
-          </>
-        )}
         {isSlide && (
           <>
+            <div className="inspector-section">Image assets{assets?.length ? ` (${assets.length})` : ''}</div>
+            {assets?.some((a) => a.thumbUrl) ? (
+              <div className="inspector-assets">
+                {assets.map(
+                  (a, i) =>
+                    a.thumbUrl && (
+                      <img key={i} className="inspector-asset" src={a.thumbUrl} alt="" loading="lazy" onError={(e) => (e.currentTarget.style.display = 'none')} />
+                    )
+                )}
+              </div>
+            ) : (
+              <p role="status">
+                {assets === undefined ? 'Loading image assets…' : assets === null ? 'Image assets unavailable.' : 'No image assets available.'}
+              </p>
+            )}
             <div className="inspector-section">Full JSON</div>
-            <pre className="inspector-json">{json ?? '…'}</pre>
+            {json != null ? (
+              <pre className="inspector-json">{json}</pre>
+            ) : (
+              <p role="status">{json === undefined ? 'Loading slide JSON…' : 'Slide JSON unavailable.'}</p>
+            )}
           </>
         )}
       </div>
