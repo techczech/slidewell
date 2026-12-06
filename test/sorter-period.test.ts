@@ -246,12 +246,16 @@ describe('“Sort undecided screenshots now” under each period', () => {
   })
 
   it('a stored period that is not a period sorts nothing (it is not everything)', async () => {
+    // Keep sorting possible, so a fallback to Everything would actually sort the invented pictures.
+    const { svc, well, box, embedded } = await trained()
+    expect(svc.canSort()).toBe(true)
     for (const bad of ['everything', '365d', 30, { period: 'all' }, '', null]) {
-      const { svc, well, embedded } = await trained(bad)
-      expect(svc.status().period).toBeNull()
-      expect(await svc.sortManual()).toEqual({ ok: false, error: PERIOD_UNREADABLE })
-      expect(proposed(well)).toEqual([])
-      expect(embedded.size).toBe(0)
+      box.period = bad
+      const value = JSON.stringify(bad)
+      expect(svc.status().period, value).toBeNull()
+      expect(await svc.sortManual(), value).toEqual({ ok: false, error: PERIOD_UNREADABLE })
+      expect(proposed(well), value).toEqual([])
+      expect(embedded.size, value).toBe(0)
     }
   })
 
