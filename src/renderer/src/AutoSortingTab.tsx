@@ -14,7 +14,7 @@ import { AboutSorterButton } from './SorterAbout'
 import { trainingState } from './teach-format'
 import { SorterRetrainSwitches } from './SorterRetrainSwitches'
 import { SortChooser, SortPiles, type SortFollowUp } from './SortPiles'
-import { sorterRunning, useCloudStatus, useSortRuns, useSorterStatus } from './sorter-hooks'
+import { sorterRunning, useCloudStatus, useSortRuns, useSorterStatus, type useConfirmedSortSend } from './sorter-hooks'
 import { day, n, when, whenShort } from './sorter-format'
 import './auto-sorting.css'
 
@@ -71,9 +71,15 @@ function lastRunNumbers(st: SorterStatus, cl: CloudStatus): { label: string; at:
   }
 }
 
-export function AutoSortingTab({ onReview, onSettings, triageUndecided }: { onReview: () => void; onSettings: () => void; triageUndecided?: number }): JSX.Element {
+export function AutoSortingTab({ confirmedSend, onReview, onSettings, triageUndecided }: {
+  confirmedSend: ReturnType<typeof useConfirmedSortSend>
+  onReview: () => void
+  onSettings: () => void
+  triageUndecided?: number
+}): JSX.Element {
   const st = useSorterStatus()
   const [cl, setCl] = useCloudStatus()
+  const { pending: sendPending, message: sendMessage, clearMessage: clearSendMessage, send } = confirmedSend
   const [result, setResult] = useState<string | null>(null)
   const [preview, setPreview] = useState<CloudPreview | null>(null)
   const [sortPending, setSortPending] = useState(false)
@@ -84,12 +90,15 @@ export function AutoSortingTab({ onReview, onSettings, triageUndecided }: { onRe
   const { runs, version: runsVersion } = useSortRuns([st?.phase, cl?.phase, st?.pending.lastProposedAt, st?.lastRun?.at, cl?.lastRun?.at].join('|'))
 
   const trainNow = useCallback(async () => {
+    clearSendMessage()
     setResult(null)
     const r = await window.sw.sorter.train()
     if (!r.ok && r.error && !r.cancelled) setResult(r.error) // on success the pushed status carries the new report
-  }, [])
+  }, [clearSendMessage])
   // one button: with a service on, main sorts on this Mac and prepares the batch (shown in the confirm box); with none, only the local sort
   const sortNow = useCallback(async () => {
+    if (sendPending) return
+    clearSendMessage()
     setResult(null)
     setPreview(null)
     setSortPending(true)
@@ -110,14 +119,13 @@ export function AutoSortingTab({ onReview, onSettings, triageUndecided }: { onRe
     } finally {
       setSortPending(false)
     }
-  }, [cl?.settings.enabled])
-  const send = useCallback(async () => {
+  }, [cl?.settings.enabled, clearSendMessage, sendPending])
+  const confirmSend = useCallback(() => {
     if (!preview?.token) return
     const token = preview.token
     setPreview(null)
-    const r = await window.sw.cloud.send(token)
-    setResult(r.message)
-  }, [preview])
+    void send(token)
+  }, [preview, send])
   const setNightly = useCallback(
     async (on: boolean) => {
       const r = await window.sw.cloud.setNightly(on)
@@ -133,7 +141,9 @@ export function AutoSortingTab({ onReview, onSettings, triageUndecided }: { onRe
   const { name } = cl
   const rep = st.report
   const running = sorterRunning(st)
-  const busy = running || cl.phase !== 'idle' || sortPending
+  const showProgress = running || cl.phase !== 'idle' || sortPending
+  const busy = showProgress || sendPending
+  const sortMessage = sendMessage ?? result
   const periodLabel = lower(st.periods.find((p) => p.id === st.period)?.label ?? '')
   const kept = st.learnable?.kept ?? rep?.trainedOn.keep ?? 0
   const binned = st.learnable?.binned ?? rep?.trainedOn.throwaway ?? 0
@@ -230,7 +240,9 @@ export function AutoSortingTab({ onReview, onSettings, triageUndecided }: { onRe
       </p>
       <p className="as-muted">Only screenshots with a date in the file name fall in a period; the others are sorted under Everything. The nightly sort takes everything.</p>
       {st.error && <p className="pic-error">The sorter stopped: {st.error}</p>}
-      {result && <div className="pic-note sorter-cloud-result" role="status">{result}</div>}
+      {sendPending
+        ? <div className="pic-note" role="status">Waiting for the send result…</div>
+        : sortMessage && <div className="pic-note sorter-cloud-result" role="status">{sortMessage}</div>}
     </div>
   )
 
@@ -432,7 +444,7 @@ export function AutoSortingTab({ onReview, onSettings, triageUndecided }: { onRe
         {rep ? (
           <>
             <div className={busy ? 'as-dim' : ''}>{trainedStatus}</div>
-            {busy ? progress : sortNowBlock}
+            {showProgress ? progress : sortNowBlock}
             <div className={busy ? 'as-dim as-stack' : 'as-stack'}>
               {pilesBlock}
               <SorterGoesBy reloadKey={runsVersion} />
@@ -453,7 +465,7 @@ export function AutoSortingTab({ onReview, onSettings, triageUndecided }: { onRe
         )}
       </div>
       {sideCard}
-      {preview && <CloudConfirm preview={preview} status={cl} onCancel={() => setPreview(null)} onSend={() => void send()} />}
+      {preview && <CloudConfirm preview={preview} status={cl} onCancel={() => setPreview(null)} onSend={confirmSend} />}
     </div>
   )
 }

@@ -5,7 +5,7 @@ import { PictureSearchStatusBar } from './PictureSearch'
 import { ReviewScreen } from './Review'
 import { TeachRoundHost } from './TeachRound'
 import { TriagePanel, useTriageScan, type TriageTab } from './TriagePanel'
-import { useSorterBusy } from './sorter-hooks'
+import { useConfirmedSortSend, useSorterBusy } from './sorter-hooks'
 import { FRAME_COMMANDS, useSearchView, type AppView } from './SearchView'
 import { ImportPanel } from './ImportPanel'
 import { ConvertPanel } from './ConvertPanel'
@@ -31,6 +31,7 @@ export default function App(): JSX.Element {
   const [appView, setAppView] = useState<AppView>('search')
   const [triageTab, setTriageTab] = useState<TriageTab>('undecided') // kept while he is on another tab
   const triageScan = useTriageScan()
+  const confirmedSend = useConfirmedSortSend()
   const sorterBusy = useSorterBusy()
   const [reviewCount, setReviewCount] = useState(0)
   const [stats, setStats] = useState<Stats | null>(null)
@@ -132,7 +133,7 @@ export default function App(): JSX.Element {
       <TeachRoundHost onShowReview={() => setAppView('review')} onOpenAutoSorting={() => { setTriageTab('auto'); setAppView('triage') }} />
       {appView === 'review' && <ReviewScreen onCount={setReviewCount} onToast={setToast} onOpenAutoSorting={() => { setTriageTab('auto'); setAppView('triage') }} />}
       {appView === 'triage' && (
-        <TriagePanel tab={triageTab} scanState={triageScan} onTab={setTriageTab} onReview={() => setAppView('review')} onSettings={() => void window.sw.app.openSettings('capture')} onChanged={() => setRefreshKey((k) => k + 1)} onToast={setToast} />
+        <TriagePanel tab={triageTab} scanState={triageScan} confirmedSend={confirmedSend} onTab={setTriageTab} onReview={() => setAppView('review')} onSettings={() => void window.sw.app.openSettings('capture')} onChanged={() => setRefreshKey((k) => k + 1)} onToast={setToast} />
       )}
       {content}
 
