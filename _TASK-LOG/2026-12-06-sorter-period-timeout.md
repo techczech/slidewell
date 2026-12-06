@@ -2,7 +2,7 @@
 entity_type: task
 id: 2026-12-06-sorter-period-timeout
 title: Invalid-period sorter test timeout
-status: in-progress
+status: done
 scope: [test-fixture, macos]
 ---
 
@@ -50,3 +50,26 @@ Temporary monotonic timers captured the six generated wells, six `trainAndTest()
 | Normal trace 2 | 5 s | 8,868.1 ms, timed out | 7,033.6 ms | 1,779.6 ms | 5.31 ms | 1,323 passed, 8 failed, 15 skipped |
 
 Across the traces, fixture creation and training account for 97–99% of the target duration. The combined time inside the manual refusal call and its assertion was under 0.27 ms in each trace. In the local trace that exceeded 5 s, well creation alone took 7.03 s. Normal-suite runs amplify the cost of building fixtures, with the exact sources of machine and I/O contention unmeasured. The repeated preparation is avoidable because every assertion can run against a single fresh, sortable well. The temporary timers were removed after measurement.
+
+## Verification of the one-well fixture
+
+The invalid-period case now trains a fresh well inside that test and verifies `canSort()` before setting each of the six invalid values. Every iteration still asserts null status, the exact unreadable-period refusal, no persisted proposals and zero requested embeddings. Each explicit period and absent-period control still trains its own fixture. The shuffled file run used `--sequence.shuffle --sequence.seed=421`.
+
+The repeated laptop runs used the same focused and normal commands as the baseline. The 30 s qualification runs passed `--testTimeout=30000` on the command line. The final full-suite rerun added `--maxWorkers=4` to reduce contention.
+
+| Run | Limit | Target case | Run outcome |
+| --- | ---: | ---: | --- |
+| Focused 1 | 5 s | 377 ms, passed | 19 passed |
+| Focused 2 | 5 s | 658 ms, passed | 19 passed |
+| Focused 3 | 5 s | 376 ms, passed | 19 passed |
+| Focused, shuffled | 5 s | 204 ms, passed | 19 passed |
+| Normal 1 | 5 s | 220 ms, passed | 1,328 passed, 3 failed, 15 skipped |
+| Normal 2 | 5 s | 528 ms, passed | 1,318 passed, 13 failed, 15 skipped |
+| Normal, extended | 30 s | 3,134 ms, passed | 1,328 passed, 3 failed, 15 skipped |
+| Normal, extended, four workers | 30 s | 337 ms, passed | 1,331 passed, 15 skipped |
+
+The default-limit normal runs still recorded timeouts elsewhere, including the trained 7d, 30d and 90d controls in the second run. Those controls passed in all four focused runs and both 30 s runs. The second default-limit run also recorded the known `online-only` swap failure. The first 30 s run failed in Related-worker recovery, Triage decisions during import and staged screenshot hydration. All three passed in the four-worker rerun. `npm run build` passed, including typechecking.
+
+### Reversal
+
+Temporarily removed the unreadable-window return from `SorterService.sortManual`. Ran `npm test -- test/sorter-period.test.ts -t 'a stored period that is not a period sorts nothing'` at the default 5 s limit. The selected case failed at the exact response assertion on `"everything"` with `{ ok: true, sorted: 9, period: "all", … }`. The other 18 cases were skipped by the filter. Restored the original service file before all passing measurements. The fixture patch changes only the invalid-period test.
