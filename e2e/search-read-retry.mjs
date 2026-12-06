@@ -165,6 +165,140 @@ async function refuseRead(page, { name, route, activate }) {
   assert.ok(!state.includes(refusal), `${name} exposed the raw refusal`)
 }
 
+async function retryRead(page, scenario) {
+  const alerts = {
+    searchMatched: 'Could not load slides.',
+    listDecks: 'Could not load presentations.',
+    deckSlides: 'Could not load slides from this presentation.'
+  }
+  assert.equal(await results(page).getByRole('alert').innerText(), alerts[scenario.route])
+  const before = await fixture(page, () => window.searchFixture.calls)
+  const id = await hold(page, scenario.route)
+  await retry(page).focus()
+  await page.keyboard.press('Enter')
+  await loading(page).waitFor()
+  assert.equal(await results(page).locator('.card').count(), 0, 'pending Retry has no selectable rows')
+  await settle(page, id, false)
+
+  const titles = scenario.route === 'deckSlides' ? ['Compass cover', 'Compass notes']
+    : scenario.route === 'listDecks' ? ['Paper Compass'] : ['Signal map', 'Map legend']
+  await results(page).getByText(titles[0], { exact: true }).waitFor()
+  assert.deepEqual(await results(page).locator('.card-title').allTextContents(), titles)
+  assert.equal(await results(page).locator('.card.selected').count(), 0)
+  await page.keyboard.press('ArrowRight')
+  await results(page).locator('.card.selected').getByText(titles[0], { exact: true }).waitFor()
+  if (titles.length > 1) {
+    await page.keyboard.press('ArrowRight')
+    await results(page).locator('.card.selected').getByText(titles[1], { exact: true }).waitFor()
+  }
+
+  const after = await fixture(page, () => window.searchFixture.calls)
+  assert.deepEqual(after.slice(before.length), [before.findLast((call) => call.route === scenario.route)],
+    'Retry issues one read of the same query, filters, match mode or presentation')
+  assert.equal(await loading(page).count(), 0)
+  assert.equal(await retry(page).count(), 0)
+  assert.equal(await results(page).getByRole('alert').count(), 0)
+  assert.equal(await searchBox(page).inputValue(), query)
+  assert.equal(await owner(page).inputValue(), 'all')
+  if (scenario.route === 'deckSlides') await results(page).locator('.context-banner').getByText('Paper Compass').waitFor()
+  await assertBridgeQuiet(page)
+}
+
+async function assertBridgeQuiet(page) {
+  const { unhandled, unexpectedArchiveCalls } = await fixture(page, () => ({
+    unhandled: window.searchFixture.unhandled,
+    unexpectedArchiveCalls: window.searchFixture.unexpectedArchiveCalls
+  }))
+  assert.deepEqual(unhandled, [], 'all refusals are handled')
+  assert.deepEqual(unexpectedArchiveCalls, [], 'the journey issues no archive writes or commands')
+}
+
+async function afterPaint(page) {
+  await page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(() => resolve()))))
+}
+
+async function lateSuccess(browser, url) {
+  const page = await openSearch(browser, url)
+  try {
+    const older = await hold(page, 'searchMatched')
+    await tab(page, 'Both').click()
+    await loading(page).waitFor()
+    const newer = await hold(page, 'searchMatched')
+    await owner(page).selectOption('others')
+    await settle(page, older, false, ['Superseded slide'])
+    await afterPaint(page)
+    assert.equal(await loading(page).count(), 1, 'an older success cannot settle the newer filter read')
+    assert.equal(await results(page).locator('.card').count(), 0)
+    await settle(page, newer, false, ['Filtered slide'])
+    await results(page).getByText('Filtered slide', { exact: true }).waitFor()
+    assert.equal(await owner(page).inputValue(), 'others')
+    await assertBridgeQuiet(page)
+    console.log('PASS changing Owner while a read is pending ignores its late success')
+  } finally {
+    await page.close()
+  }
+}
+
+async function lateRefusal(browser, url) {
+  const page = await openSearch(browser, url)
+  try {
+    const context = cases.find(({ route }) => route === 'deckSlides')
+    await refuseRead(page, context)
+    const older = await hold(page, 'deckSlides')
+    await retry(page).click()
+    await loading(page).waitFor()
+    await results(page).getByRole('button', { name: /exit context/ }).press('Enter')
+    await results(page).getByText('Signal map', { exact: true }).waitFor()
+    await settle(page, older, true)
+    await afterPaint(page)
+    assert.equal(await results(page).getByRole('alert').count(), 0)
+    assert.equal(await results(page).locator('.context-banner').count(), 0)
+    assert.deepEqual(await results(page).locator('.card-title').allTextContents(), ['Signal map', 'Map legend'])
+    await assertBridgeQuiet(page)
+    console.log('PASS exiting context while Retry is pending ignores its late refusal')
+  } finally {
+    await page.close()
+  }
+}
+
+async function navigateAway(browser, url) {
+  const page = await openSearch(browser, url)
+  try {
+    await refuseRead(page, cases[0])
+    const older = await hold(page, 'searchMatched')
+    await retry(page).click()
+    await loading(page).waitFor()
+    const views = page.getByRole('tablist', { name: 'View', exact: true })
+    const review = views.getByRole('tab', { name: /^Review/ })
+    await review.click()
+    const heading = page.locator('.rv-head h1')
+    await heading.waitFor()
+    const reviewHeading = await heading.innerText()
+
+    await settle(page, older, false, ['Departed search row'])
+    await afterPaint(page)
+    assert.equal(await review.getAttribute('aria-selected'), 'true')
+    assert.equal(await heading.innerText(), reviewHeading)
+    assert.equal(await results(page).count(), 0)
+    assert.equal(await page.evaluate(() => document.activeElement?.textContent?.trim().startsWith('Review')), true)
+
+    const reopened = await hold(page, 'searchMatched')
+    await views.getByRole('tab', { name: 'Search', exact: true }).click()
+    await loading(page).waitFor()
+    await settle(page, reopened, false, ['Returned search row'])
+    await results(page).getByText('Returned search row', { exact: true }).waitFor()
+    assert.equal(await searchBox(page).inputValue(), query)
+    assert.equal(await owner(page).inputValue(), 'all')
+    assert.equal(await tab(page, 'Both').getAttribute('aria-selected'), 'true')
+    assert.equal(await results(page).getByRole('alert').count(), 0)
+    assert.deepEqual(await results(page).locator('.card-title').allTextContents(), ['Returned search row'])
+    await assertBridgeQuiet(page)
+    console.log('PASS leaving Search keeps Review stable and reopening reads the preserved search')
+  } finally {
+    await page.close()
+  }
+}
+
 const server = await createServer({
   configFile: false, root: resolve(import.meta.dirname, '../src/renderer'), plugins: [react()],
   logLevel: 'error', server: { host: '127.0.0.1', port: 0 }
@@ -177,8 +311,17 @@ try {
   for (const scenario of cases) {
     const page = await openSearch(browser, url)
     try {
+      if (scenario.route === 'deckSlides') {
+        // A collapsed Both band must not hide the keyboard targets of contextual slides.
+        await tab(page, 'Both').click()
+        await results(page).getByRole('button', { name: /Words match/ }).click()
+        await page.getByRole('tablist', { name: 'Match', exact: true }).getByText('Words', { exact: true }).click()
+        await results(page).getByText('Signal map', { exact: true }).waitFor()
+      }
       await refuseRead(page, scenario)
       console.log(`PASS ${scenario.name} settles a refused read and offers Retry`)
+      await retryRead(page, scenario)
+      console.log(`PASS ${scenario.name} retries the same read and restores keyboard selection`)
     } catch (error) {
       console.error(`FAIL ${scenario.name}: ${error.message}`)
       recordFailure(`${scenario.name}: ${error.message}`)
@@ -194,6 +337,16 @@ try {
   assert.equal(await retry(page).count(), 0)
   assert.equal(await results(page).getByRole('alert').count(), 0)
   console.log('PASS a clean empty reply shows the ordinary empty result')
+  await page.close()
+
+  for (const journey of [lateSuccess, lateRefusal, navigateAway]) {
+    try {
+      await journey(browser, url)
+    } catch (error) {
+      console.error(`FAIL ${journey.name}: ${error.message}`)
+      recordFailure(`${journey.name}: ${error.message}`)
+    }
+  }
 } finally {
   await browser?.close()
   await server.close()
