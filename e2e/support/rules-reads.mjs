@@ -21,6 +21,16 @@ export async function checkRulesReads(page, url, check) {
   const empty = section.getByText('No screenshot has an app name yet.')
   const row = section.locator('[data-app="Brightloom"]')
   const keep = row.getByRole('radio', { name: 'Usually keep' })
+  const saveError = section.locator('.gb-table-block .pic-error')
+  const rulesState = () => section.evaluate((el) => {
+    const row = el.querySelector('[data-app="Brightloom"]')
+    return {
+      rule: row?.querySelector('input:checked')?.labels[0].textContent.trim(),
+      counts: Array.from(row?.querySelectorAll('td.n') ?? [], (cell) => cell.textContent.trim()),
+      readStatus: Array.from(el.querySelectorAll('[role="status"]:not(.gb-saved)'), (status) => status.textContent.trim()),
+      saveError: el.querySelector('.gb-table-block .pic-error')?.textContent
+    }
+  })
   const settle = () => page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))))
   // Changing the fake last-sort time runs the normal reloadKey path without running a sort.
   const reload = async (mode) => {
@@ -94,6 +104,35 @@ export async function checkRulesReads(page, url, check) {
   await reload('normal')
   const writes = await page.evaluate(() => window.__fake.calls.setAppRule)
   check('rules Retry: a valid rule saves once and persists in the next read', JSON.stringify(writes) === '[["Brightloom","keep"],["Brightloom","throwaway"]]' && await throwAway.isChecked() && (await row.locator('td').nth(1).innerText()).startsWith('42'))
+
+  for (const outcome of ['success', 'refusal']) {
+    await reload('normal')
+    const accepted = await rulesState()
+    await page.evaluate(() => {
+      const { apps, rulesWrite } = window.__fake
+      Object.assign(apps.find((a) => a.app === 'Brightloom'), { rule: 'keep', kept: 63, thrownAway: 21, undecided: 306 })
+      rulesWrite.mode = 'throw'
+    })
+    await reload('hold')
+    await page.evaluate(() => {
+      // The pending read already captured a different table.
+      Object.assign(window.__fake.apps.find((a) => a.app === 'Brightloom'), { rule: 'throwaway', kept: 42, thrownAway: 11, undecided: 412 })
+    })
+    await keep.click()
+    await saveError.waitFor()
+    const expected = { ...accepted, saveError: 'The rule was not saved.' }
+    const refused = await rulesState()
+    check('rules save throw before late ' + outcome + ': keeps the accepted table and shows the save refusal', JSON.stringify(refused) === JSON.stringify(expected), JSON.stringify({ expected, actual: refused }))
+
+    await page.evaluate((result) => {
+      const reply = window.__fake.rulesRead.held.shift()
+      if (result === 'success') reply.resolve()
+      else reply.reject(new Error('Generated obsolete rules read refused'))
+    }, outcome)
+    await settle()
+    const settled = await rulesState()
+    check('rules save throw: late refresh ' + outcome + ' cannot change the rules state', JSON.stringify(settled) === JSON.stringify(expected), JSON.stringify({ expected, actual: settled }))
+  }
 
   await page.evaluate((report) => {
     const { rulesRead, sorter, push } = window.__fake
