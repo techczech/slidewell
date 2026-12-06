@@ -96,7 +96,7 @@ function installFake() {
     builtIn: { keep: ['Claude or ChatGPT answer', 'Slides on screen', 'Looks like a chart'], throwaway: ['TalkWeaver, WriteFlex or SlideWell screen', 'Terminal window', 'System Settings window', 'Finder window'] }
   })
   const rulesRead = { mode: 'normal', calls: 0, held: [] }
-  const rulesWrite = { mode: 'normal' }
+  const rulesWrite = { mode: 'normal', hold: false, release: null }
   const appOf = (name) => apps.find((a) => a.app.toLowerCase() === String(name).trim().toLowerCase())
   const appCounts = (state) =>
     apps
@@ -195,8 +195,13 @@ function installFake() {
         },
         setAppRule: async (app, rule) => {
           calls.setAppRule.push([app, rule])
-          if (rulesWrite.mode === 'throw') throw new Error('Generated rules save threw')
-          if (rulesWrite.mode === 'refuse') return { ok: false, error: 'Generated rule save refused.', goesBy: goesBy() }
+          const { mode, hold } = rulesWrite
+          if (hold) {
+            await new Promise((resolve) => { rulesWrite.release = resolve })
+            rulesWrite.release = null
+          }
+          if (mode === 'throw') throw new Error('Generated rules save threw')
+          if (mode === 'refuse') return { ok: false, error: 'Generated rule save refused.', goesBy: goesBy() }
           const a = appOf(app)
           if (!a || !(rule === null || rule === 'keep' || rule === 'throwaway')) return { ok: false, error: 'That is not a rule the sorter knows.', goesBy: goesBy() }
           a.rule = rule

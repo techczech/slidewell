@@ -201,6 +201,51 @@ export async function checkRulesReads(page, url, check) {
     check('rules write: late read cannot replace the ' + label + ' table', JSON.stringify(afterLateRead) === JSON.stringify(expectedReply), JSON.stringify(afterLateRead))
   }
 
+  const savedBanner = section.getByText(/^Rule saved\./)
+  await savedBanner.waitFor()
+  const beforeHeldSave = await rulesState()
+  await page.evaluate(() => Object.assign(window.__fake.rulesWrite, { mode: 'throw', hold: true }))
+  await keep.click()
+  await page.waitForFunction(() => window.__fake.rulesWrite.release !== null)
+  check('rules save: a pending save hides the previous success banner', !(await savedBanner.isVisible()))
+
+  await setBrightloom({ kept: 69, thrownAway: 23, undecided: 396 })
+  await reload('hold')
+  await page.evaluate(() => window.__fake.rulesWrite.release())
+  await saveError.waitFor()
+  const pendingRead = await rulesState()
+  const expectedPendingRead = { ...beforeHeldSave, readStatus: [refreshStatus], saveError: saveRefusal }
+  check('rules save throw: refresh started during save still shows progress',
+    JSON.stringify(pendingRead) === JSON.stringify(expectedPendingRead), JSON.stringify(pendingRead))
+  await releaseRead()
+  await settle()
+  const newerRead = await rulesState()
+  const expectedNewerRead = { ...expectedPendingRead, counts: ['69 75%', '23', '396'], readStatus: [] }
+  check('rules save throw: refresh started during save updates the table',
+    JSON.stringify(newerRead) === JSON.stringify(expectedNewerRead), JSON.stringify(newerRead))
+
+  await reload('normal')
+  await reload('refuse')
+  const beforeThrownRetry = await rulesState()
+  await page.evaluate(() => { window.__fake.rulesRead.mode = 'hold' })
+  await retry.click()
+  await page.waitForFunction(() => window.__fake.rulesRead.held.length === 1)
+  check('rules save throw during Retry: Retry is disabled while its read is pending', await retry.isDisabled())
+  await keep.click()
+  await page.waitForFunction(() => window.__fake.rulesWrite.release !== null)
+  await page.evaluate(() => window.__fake.rulesWrite.release())
+  await saveError.waitFor()
+  const interruptedRetry = await rulesState()
+  const expectedInterruptedRetry = { ...beforeThrownRetry, saveError: saveRefusal }
+  check('rules save throw during Retry: Retry is enabled and the read warning stays',
+    await retry.isVisible() && await retry.isEnabled() &&
+    JSON.stringify(interruptedRetry) === JSON.stringify(expectedInterruptedRetry), JSON.stringify(interruptedRetry))
+  await releaseRead()
+  await settle()
+  check('rules save throw during Retry: the retired reply leaves the warning and Retry available',
+    await retry.isVisible() && await retry.isEnabled() &&
+    JSON.stringify(await rulesState()) === JSON.stringify(expectedInterruptedRetry))
+
   await page.evaluate((report) => {
     const { rulesRead, sorter, push } = window.__fake
     rulesRead.mode = 'refuse'
