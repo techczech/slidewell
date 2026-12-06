@@ -479,7 +479,9 @@ async function scanTriageSourceNow(
       const values = [hash, f.kind, f.rel, name, f.ext, String(f.size), String(f.mtime), posterRel,
         contentHash ? '0' : '1', ocr, new Date().toISOString(), sourceRoot, parsed?.takenAt ?? '',
         parsed?.app ?? '', parsed?.window ?? ''].map(sqlString)
-      await runScript(db, `
+      const directory = await fsp.realpath(dirname(db))
+      if (!sourceCurrent()) return skipped
+      await runScript(join(directory, basename(db)), `
         BEGIN IMMEDIATE;
         DELETE FROM triage_relocation_observations WHERE triage_rowid IN
           (SELECT rowid FROM triage_fts WHERE rel_path = ${rel} AND source = ${source});
@@ -487,7 +489,7 @@ async function scanTriageSourceNow(
         INSERT INTO triage_fts (hash, kind, rel_path, filename, ext, size, mtime, poster_rel, offline, ocr_text, scanned_at, source, taken_at, app, window_title)
           VALUES (${values.join(', ')});
         COMMIT;
-      `)
+      `, 60_000)
     }
     if (i % 3 === 0 || i === files.length) onProgress?.(`processed ${i}/${files.length} · ${indexed} read · ${offlineN} not downloaded`)
   }
