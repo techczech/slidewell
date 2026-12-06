@@ -109,7 +109,11 @@ export function useSearchView({
   const [groupByDeck, setGroupByDeck] = useState(false)
   const [clusters, setClusters] = useState<SlideClusterResult[]>([])
   const [deckCards, setDeckCards] = useState<DeckCard[]>([])
-  const [loading, setLoading] = useState(false)
+  const [readState, setReadState] = useState<'loading' | 'ready' | 'failed'>('loading')
+  const [readAttempt, setReadAttempt] = useState(0)
+  const queryPending = query.trim() !== debounced
+  const loading = readState === 'loading' || queryPending
+  const resultsReady = readState === 'ready' && !queryPending
   const [menu, setMenu] = useState<{ cluster: SlideClusterResult; x: number; y: number } | null>(null)
   const [lightbox, setLightbox] = useState<{ list: SlideResult[]; index: number } | null>(null)
   const [expanded, setExpanded] = useState<SlideClusterResult | null>(null)
@@ -123,8 +127,8 @@ export function useSearchView({
   // an item opened from "More like this": the inspector shows it instead of the selected card until selection moves
   const [pinned, setPinned] = useState<SlideResult | null>(null)
   const [paletteOpen, setPaletteOpen] = useState(false)
-  const reqId = useRef(0)
   const searchRef = useRef<HTMLInputElement>(null)
+  const resultsRef = useRef<HTMLElement>(null)
   // Changing any filter exits deck-context (you're back to searching/browsing the whole archive).
   const patch = (p: Partial<SearchFilters>): void => {
     setDeckFilter(null)
@@ -149,39 +153,41 @@ export function useSearchView({
   }, [query])
 
   useEffect(() => {
-    const id = ++reqId.current
-    setLoading(true)
+    if (appView !== 'search' || queryPending) return
+    // Each read belongs to this visit, route and set of inputs.
+    let live = true
+    setReadState('loading')
     void (async () => {
-      // Deck MODE (browse presentations) — unless we're scoped into one deck via "see in context".
-      if (filters.type === 'decks' && !deckFilter) {
-        const d = await window.sw.archive.listDecks(filters)
-        if (id !== reqId.current) return
-        setDeckCards(d)
-        setClusters([])
-        setLoading(false)
-        return
+      try {
+        if (filters.type === 'decks' && !deckFilter) {
+          const result = await window.sw.archive.listDecks(filters)
+          if (!live) return
+          setDeckCards(result)
+          setClusters([])
+        } else if (deckFilter) {
+          const slides = await window.sw.archive.deckSlides(deckFilter.pid)
+          if (!live) return
+          setDeckCards([])
+          setClusters(slides.map((s) => ({ representative: s, members: [s], size: 1, deckCount: 1 })))
+          setRelated([])
+          setMatchRan('words')
+        } else {
+          // Words only takes the fast path in the main process: no picture query is made.
+          const result = await window.sw.archive.searchMatched(debounced, filters, shownMatch)
+          if (!live) return
+          setDeckCards([])
+          setClusters(result.words)
+          setRelated(result.related)
+          setMatchRan(result.mode)
+          setRelatedAll(false)
+        }
+        setReadState('ready')
+      } catch {
+        if (live) setReadState('failed')
       }
-      if (deckFilter) {
-        const res = (await window.sw.archive.deckSlides(deckFilter.pid)).map((s) => ({ representative: s, members: [s], size: 1, deckCount: 1 }))
-        if (id !== reqId.current) return
-        setDeckCards([])
-        setClusters(res)
-        setRelated([])
-        setMatchRan('words')
-        setLoading(false)
-        return
-      }
-      // Words only takes the fast path in the main process: no picture query is made.
-      const res = await window.sw.archive.searchMatched(debounced, filters, shownMatch)
-      if (id !== reqId.current) return
-      setDeckCards([])
-      setClusters(res.words)
-      setRelated(res.related)
-      setMatchRan(res.mode)
-      setRelatedAll(false)
-      setLoading(false)
     })()
-  }, [debounced, filters, refreshKey, deckFilter, shownMatch])
+    return () => { live = false }
+  }, [appView, queryPending, debounced, filters, refreshKey, deckFilter, shownMatch, readAttempt])
 
   // Counts on the From chips follow the query and the other filters (not From itself).
   useEffect(() => {
@@ -287,24 +293,25 @@ export function useSearchView({
   // representatives in render order, so the lightbox steps through what's shown
   const fold = relatedFold(related.map((c) => c.representative))
   const relatedShown = useMemo(() => (relatedAll ? related : related.slice(0, RELATED_SHOWN)), [related, relatedAll])
+  const wordsCollapsed = collapsed.words && matchRan === 'both'
   const wordReps = useMemo(
-    () => (collapsed.words ? [] : view.groups ? view.groups.flatMap((g) => g.slides.map((c) => c.representative)) : (view.flat ?? []).map((c) => c.representative)),
-    [view, collapsed.words]
+    () => (wordsCollapsed ? [] : view.groups ? view.groups.flatMap((g) => g.slides.map((c) => c.representative)) : (view.flat ?? []).map((c) => c.representative)),
+    [view, wordsCollapsed]
   )
   const relatedReps = useMemo(() => (collapsed.related ? [] : relatedShown.map((c) => c.representative)), [relatedShown, collapsed.related])
   const orderedReps = useMemo(() => [...wordReps, ...relatedReps], [wordReps, relatedReps])
 
   // keyboard selection model: one list of items (slides/images OR decks), a current selection.
   const deckMode = filters.type === 'decks' && !deckFilter
-  const navCount = deckMode ? sortedDecks.length : orderedReps.length
+  const navCount = appView === 'search' && resultsReady ? (deckMode ? sortedDecks.length : orderedReps.length) : 0
   const current: SlideResult | DeckCard | null = sel >= 0 && sel < navCount ? (deckMode ? sortedDecks[sel] : orderedReps[sel]) : null
   const selectedDeck = deckMode ? current as DeckCard | null : null
-  const selectedRep = !deckMode && sel >= 0 && sel < orderedReps.length ? orderedReps[sel] : null
+  const selectedRep = deckMode ? null : current as SlideResult | null
   // the lightbox-aware target for ⌘K / shortcuts: the image being viewed in the slideshow, else the grid selection
   const activeItem: SlideResult | DeckCard | null = lightbox ? lightbox.list[lightbox.index] : current
   // other slides of the same group (group-by-presentation) — shown in the inspector
-  useEffect(() => setPinned(null), [sel, inspectorOpen, debounced, filters, deckFilter, refreshKey])
-  const shownHit = pinned ?? selectedRep
+  useEffect(() => setPinned(null), [sel, inspectorOpen, debounced, filters, deckFilter, refreshKey, shownMatch, readAttempt])
+  const shownHit = resultsReady ? pinned ?? selectedRep : null
   const siblings = useMemo<SlideResult[]>(() => {
     if (pinned || !selectedRep || !view.groups) return []
     const g = view.groups.find((grp) => grp.slides.some((c) => c.representative === selectedRep))
@@ -312,7 +319,7 @@ export function useSearchView({
   }, [selectedRep, view, pinned])
 
   // reset selection when the result set changes
-  useEffect(() => setSel(-1), [debounced, filters, deckFilter, refreshKey])
+  useEffect(() => setSel(-1), [appView, debounced, filters, deckFilter, refreshKey, shownMatch, readAttempt])
 
   // Delete-by-filter: remove the Others' Library presentations matching the current query + filters
   // (the main process shows a confirm with the real count). No filter → deletes the whole library.
@@ -477,7 +484,8 @@ export function useSearchView({
         }
         return
       }
-      const id = commandForEvent(e, bindings, { inField: typing, onControl: false, overlay: false })
+      const onReadControl = el instanceof HTMLButtonElement && !!el.closest('.search-read-failure, .context-banner')
+      const id = commandForEvent(e, bindings, { inField: typing, onControl: onReadControl, overlay: false })
       if (!id || FRAME_COMMANDS.has(id)) return // the frame's commands are handled for every screen below
       // the lightbox owns ← → and Esc (its own listener); the copy actions there act on the image on screen
       if (lightbox && (id.startsWith('move-') || id === 'open-item')) return
@@ -654,11 +662,36 @@ export function useSearchView({
         </div>
       </div>
 
-      <main className="results">
-        {filters.type === 'decks' && !deckFilter ? (
-          loading ? (
-            <div className="results-head">loading…</div>
-          ) : sortedDecks.length === 0 ? (
+      <main className="results" ref={resultsRef} tabIndex={-1}>
+        {deckFilter && (
+          <div className="context-banner">
+            <span>
+              In context: <b>{deckFilter.title}</b>
+              {resultsReady && clusters.length > 0 && ` — ${clusters.length} slide${clusters.length === 1 ? '' : 's'} in order. Use any of them.`}
+            </span>
+            <button type="button" className="link" onClick={() => setDeckFilter(null)}>✕ exit context</button>
+          </div>
+        )}
+        {loading ? (
+          <div className="results-head">loading…</div>
+        ) : readState === 'failed' ? (
+          <div className="empty search-read-failure">
+            <p className="empty-title" role="alert">
+              {deckFilter ? 'Could not load slides from this presentation.' : `Could not load ${countNoun(filters.type, 2)}.`}
+            </p>
+            <button
+              type="button"
+              className="primary-btn"
+              onClick={() => {
+                resultsRef.current?.focus()
+                setReadAttempt((attempt) => attempt + 1)
+              }}
+            >
+              Retry
+            </button>
+          </div>
+        ) : deckMode ? (
+          sortedDecks.length === 0 ? (
             <Empty title="No presentations match these filters." sub="Widen the Date / Owner / Category / Presentation filters." />
           ) : (
             <>
@@ -680,10 +713,10 @@ export function useSearchView({
               </div>
             </>
           )
-        ) : loading ? (
-          <div className="results-head">loading…</div>
         ) : clusters.length === 0 && related.length === 0 ? (
-          filters.from === 'screenshots' ? (
+          deckFilter ? (
+            <Empty title="No slides in this presentation." sub="Exit context to return to your search." />
+          ) : filters.from === 'screenshots' ? (
             filters.library === 'others' ? (
               <Empty title="Screenshots are your own content." sub="Set Library to “Mine” or “All” — “Others” hides them." />
             ) : (
@@ -694,14 +727,7 @@ export function useSearchView({
           )
         ) : (
           <>
-            {deckFilter ? (
-              <div className="context-banner">
-                <span>
-                  In context: <b>{deckFilter.title}</b> — {clusters.length} slide{clusters.length === 1 ? '' : 's'} in order. Use any of them.
-                </span>
-                <button className="link" onClick={() => setDeckFilter(null)}>✕ exit context</button>
-              </div>
-            ) : matchRan !== 'words' ? null : (
+            {!deckFilter && matchRan === 'words' && (
               <div className="results-head">
                 {debounced
                   ? `${clusters.length} result${clusters.length === 1 ? '' : 's'} for “${debounced}”`
@@ -727,7 +753,7 @@ export function useSearchView({
             {!deckFilter && matchRan === 'both' && clusters.length === 0 && (
               <div className="match-note info">No {countNoun(filters.type, 1)} contains these words — showing {countNoun(filters.type, 2)} that look related</div>
             )}
-            {collapsed.words && matchRan === 'both' ? null : view.groups ? (
+            {wordsCollapsed ? null : view.groups ? (
               view.groups.map((g) => (
                 <div className="deck-group" key={g.deck}>
                   <div className="deck-group-head">

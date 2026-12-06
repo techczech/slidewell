@@ -46,3 +46,6 @@ jobs:
       - name: Run Auto sorting renderer journey
         if: ${{ !cancelled() && steps.browser.outcome == 'success' }}
         run: npm run test:auto-sorting-ui
+      - name: Run Search read Retry renderer journey
+        if: ${{ !cancelled() && steps.browser.outcome == 'success' }}
+        run: npm run test:search-read-retry
