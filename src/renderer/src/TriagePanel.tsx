@@ -4,7 +4,7 @@ import { IDLE, adoptStatus, applySnapshot, failureMessage, importButtonLabel, im
 import type { TriageItem, TriageCounts } from '../../preload'
 import { AutoSortingTab } from './AutoSortingTab'
 import { TriageAppBar, TriageAppMenu, useTickedApps } from './TriageAppMenu'
-import { useSorterBusy } from './sorter-hooks'
+import { useSorterBusy, type useConfirmedSortSend } from './sorter-hooks'
 import { CaptureFolderNotice, useCaptureFolders } from './CaptureFolderNotice'
 
 // Partition triage items into [date, items] groups, preserving the (date-sorted) order.
@@ -60,9 +60,10 @@ export function useTriageScan() {
 // to this panel (it bails while the Triage tab is showing), so we run our own. Triage is a main tab;
 // its fifth tab, Auto sorting, is not a grid: the grid controls and grid keys are off there.
 export type TriageTab = 'undecided' | 'selected' | 'excluded' | 'all' | 'auto'
-export function TriagePanel({ tab, scanState, onTab, onReview, onSettings, onChanged, onToast }: {
+export function TriagePanel({ tab, scanState, confirmedSend, onTab, onReview, onSettings, onChanged, onToast }: {
   tab: TriageTab
   scanState: ReturnType<typeof useTriageScan>
+  confirmedSend: ReturnType<typeof useConfirmedSortSend>
   onTab: (t: TriageTab) => void
   onReview: () => void
   onSettings: () => void
@@ -416,7 +417,7 @@ export function TriagePanel({ tab, scanState, onTab, onReview, onSettings, onCha
 
           {tab !== 'auto' && <CaptureFolderNotice paths={missingFolders.map((s) => s.path)} />}
           {tab === 'auto' ? (
-            <AutoSortingTab onReview={onReview} onSettings={() => void window.sw.app.openSettings('sorter-service')} triageUndecided={counts.undecided} />
+            <AutoSortingTab confirmedSend={confirmedSend} onReview={onReview} onSettings={() => void window.sw.app.openSettings('sorter-service')} triageUndecided={counts.undecided} />
           ) : root === undefined ? (
             <div className="triage-empty">loading…</div>
           ) : root === null && counts.total === 0 && missingFolders.length === 0 ? (

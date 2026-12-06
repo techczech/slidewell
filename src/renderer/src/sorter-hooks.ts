@@ -1,6 +1,6 @@
 // The sorter's two status stores (local sorter, cloud step) as hooks, shared by the Auto sorting tab,
 // Settings › Screenshot sorter and the title bar's "sorting" dot. Main owns both; these only read.
-import { useEffect, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import type { CloudStatus, SortRun, SorterLearning, SorterStatus } from '../../preload'
 
 export function useSorterStatus(): SorterStatus | null {
@@ -29,6 +29,32 @@ export function useCloudStatus(): [CloudStatus | null, (s: CloudStatus) => void]
     }
   }, [])
   return [st, setSt]
+}
+
+/** Own the confirmed send in the app shell so leaving Auto sorting does not lose its state. */
+export function useConfirmedSortSend() {
+  const inFlight = useRef(false)
+  const [pending, setPending] = useState(false)
+  const [message, setMessage] = useState<string | null>(null)
+
+  const clearMessage = useCallback(() => setMessage(null), [])
+  const send = useCallback(async (token: string) => {
+    if (inFlight.current) return
+    inFlight.current = true
+    setPending(true)
+    try {
+      const summary = await window.sw.cloud.send(token)
+      setMessage(summary.message)
+    } catch {
+      // The service may have received the batch. Main issues a new token on the next Sort now.
+      setMessage('Could not confirm whether the screenshots were sent. To try again, press Sort now and review the new batch.')
+    } finally {
+      inFlight.current = false
+      setPending(false)
+    }
+  }, [])
+
+  return { pending, message, clearMessage, send }
 }
 
 /** Whether the local sorter is embedding, training or sorting. */
