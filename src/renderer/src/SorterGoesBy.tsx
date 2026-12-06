@@ -70,8 +70,10 @@ export function SorterGoesBy({ reloadKey }: { reloadKey: number }): JSX.Element 
   }, [read, reloadKey])
 
   const set = useCallback(async (app: string, rule: AppLean | null) => {
+    const readVersionAtSaveStart = readVersion.current
     setTouched((t) => (t.includes(app) ? t : [...t, app]))
     setBusy(true)
+    setSaved(false)
     setError(null)
     try {
       const r = await window.sw.sorter.setAppRule(app, rule)
@@ -82,13 +84,15 @@ export function SorterGoesBy({ reloadKey }: { reloadKey: number }): JSX.Element 
       if (r.ok) setSaved(true)
       else setError(r.error ?? 'The rule was not saved.')
     } catch {
-      // Retire pending reads while keeping the last accepted table and any prior read refusal.
-      readVersion.current++
-      setReadState((state) => {
-        if (state === 'retrying') return 'failed'
-        if (state === 'loading') return 'ready'
-        return state
-      })
+      // The throw supplies no table. A read started during the save can still settle it.
+      if (readVersion.current === readVersionAtSaveStart) {
+        readVersion.current++
+        setReadState((state) => {
+          if (state === 'retrying') return 'failed'
+          if (state === 'loading') return 'ready'
+          return state
+        })
+      }
       setError('The rule was not saved.')
     } finally {
       setBusy(false)
