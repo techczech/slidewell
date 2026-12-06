@@ -82,6 +82,13 @@ export function SorterGoesBy({ reloadKey }: { reloadKey: number }): JSX.Element 
       if (r.ok) setSaved(true)
       else setError(r.error ?? 'The rule was not saved.')
     } catch {
+      // Retire pending reads while keeping the last accepted table and any prior read refusal.
+      readVersion.current++
+      setReadState((state) => {
+        if (state === 'retrying') return 'failed'
+        if (state === 'loading') return 'ready'
+        return state
+      })
       setError('The rule was not saved.')
     } finally {
       setBusy(false)
@@ -104,7 +111,9 @@ export function SorterGoesBy({ reloadKey }: { reloadKey: number }): JSX.Element 
           <button type="button" className="as-link" disabled={readState === 'retrying'} onClick={read}>Retry</button>
         </div>
       )}
-      {!data && readState === 'loading' && <p className="as-muted" role="status">Reading the sorter rules…</p>}
+      {readState === 'loading' && (
+        <p className="as-muted" role="status">{data ? 'Refreshing the sorter rules…' : 'Reading the sorter rules…'}</p>
+      )}
       {data && (
         <div className="gb-cols">
           <div className="as-block gb-table-block">

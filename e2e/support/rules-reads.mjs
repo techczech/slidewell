@@ -21,6 +21,16 @@ export async function checkRulesReads(page, url, check) {
   const empty = section.getByText('No screenshot has an app name yet.')
   const row = section.locator('[data-app="Brightloom"]')
   const keep = row.getByRole('radio', { name: 'Usually keep' })
+  const saveError = section.locator('.gb-table-block .pic-error')
+  const rulesState = () => section.evaluate((el) => {
+    const row = el.querySelector('[data-app="Brightloom"]')
+    return {
+      rule: row?.querySelector('input:checked')?.labels[0].textContent.trim(),
+      counts: Array.from(row?.querySelectorAll('td.n') ?? [], (cell) => cell.textContent.trim()),
+      readStatus: Array.from(el.querySelectorAll('[role="status"]:not(.gb-saved)'), (status) => status.textContent.trim()),
+      saveError: el.querySelector('.gb-table-block .pic-error')?.textContent
+    }
+  })
   const settle = () => page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))))
   // Changing the fake last-sort time runs the normal reloadKey path without running a sort.
   const reload = async (mode) => {
@@ -94,6 +104,102 @@ export async function checkRulesReads(page, url, check) {
   await reload('normal')
   const writes = await page.evaluate(() => window.__fake.calls.setAppRule)
   check('rules Retry: a valid rule saves once and persists in the next read', JSON.stringify(writes) === '[["Brightloom","keep"],["Brightloom","throwaway"]]' && await throwAway.isChecked() && (await row.locator('td').nth(1).innerText()).startsWith('42'))
+
+  for (const outcome of ['success', 'refusal']) {
+    await reload('normal')
+    const accepted = await rulesState()
+    await page.evaluate(() => {
+      const { apps, rulesWrite } = window.__fake
+      Object.assign(apps.find((a) => a.app === 'Brightloom'), { rule: 'keep', kept: 63, thrownAway: 21, undecided: 306 })
+      rulesWrite.mode = 'throw'
+    })
+    await reload('hold')
+    await page.evaluate(() => {
+      // The pending read already captured a different table.
+      Object.assign(window.__fake.apps.find((a) => a.app === 'Brightloom'), { rule: 'throwaway', kept: 42, thrownAway: 11, undecided: 412 })
+    })
+    await keep.click()
+    await saveError.waitFor()
+    const expected = { ...accepted, saveError: 'The rule was not saved.' }
+    const refused = await rulesState()
+    check('rules save throw before late ' + outcome + ': keeps the accepted table and shows the save refusal', JSON.stringify(refused) === JSON.stringify(expected), JSON.stringify({ expected, actual: refused }))
+
+    await page.evaluate((result) => {
+      const reply = window.__fake.rulesRead.held.shift()
+      if (result === 'success') reply.resolve()
+      else reply.reject(new Error('Generated obsolete rules read refused'))
+    }, outcome)
+    await settle()
+    const settled = await rulesState()
+    check('rules save throw: late refresh ' + outcome + ' cannot change the rules state', JSON.stringify(settled) === JSON.stringify(expected), JSON.stringify({ expected, actual: settled }))
+  }
+
+  const setBrightloom = (changes) => page.evaluate((patch) => {
+    Object.assign(window.__fake.apps.find((a) => a.app === 'Brightloom'), patch)
+  }, changes)
+  const callLog = () => page.evaluate(() => ({
+    reads: window.__fake.rulesRead.calls,
+    writes: window.__fake.calls.setAppRule.length,
+    actions: JSON.stringify(window.__fake.calls)
+  }))
+  const releaseRead = () => page.evaluate(() => window.__fake.rulesRead.held.shift().resolve())
+  const refreshStatus = 'Refreshing the sorter rules…'
+  const saveRefusal = 'The rule was not saved.'
+
+  // Start the recovery checks from a settled table even when the ordering probe fails.
+  await reload('normal')
+  const beforeRefresh = await rulesState()
+  await setBrightloom({ rule: 'keep', kept: 57, thrownAway: 19, undecided: 400 })
+  await reload('hold')
+  const pending = await rulesState()
+  const expectedPending = { ...beforeRefresh, readStatus: [refreshStatus] }
+  check('rules refresh after a thrown save: shows progress alongside the retained table',
+    JSON.stringify(pending) === JSON.stringify(expectedPending), JSON.stringify(pending))
+  await releaseRead()
+  await section.getByText(refreshStatus, { exact: true }).waitFor({ state: 'hidden' })
+  const refreshed = await rulesState()
+  const expectedRefresh = { rule: 'Usually keep', counts: ['57 75%', '19', '400'], readStatus: [], saveError: saveRefusal }
+  check('rules refresh after a thrown save: the current reply updates the rule and counts and ends progress',
+    JSON.stringify(refreshed) === JSON.stringify(expectedRefresh), JSON.stringify(refreshed))
+
+  await reload('refuse')
+  await setBrightloom({ kept: 60, thrownAway: 20, undecided: 399 })
+  await page.evaluate(() => { window.__fake.rulesRead.mode = 'normal' })
+  const beforeRecovery = await callLog()
+  await retry.click()
+  await retry.waitFor({ state: 'hidden' })
+  const recovered = await rulesState()
+  const expectedRecovery = { ...expectedRefresh, counts: ['60 75%', '20', '399'] }
+  const recoveryCalls = await callLog()
+  check('rules Retry after a thrown save: reads once and clears the read warning',
+    recoveryCalls.reads === beforeRecovery.reads + 1 &&
+    recoveryCalls.actions === beforeRecovery.actions &&
+    JSON.stringify(recovered) === JSON.stringify(expectedRecovery), JSON.stringify(recovered))
+
+  for (const outcome of ['refuse', 'normal']) {
+    await reload('hold')
+    const refused = outcome === 'refuse'
+    await setBrightloom(refused ? { kept: 63, thrownAway: 21, undecided: 398 } : { kept: 66, thrownAway: 22, undecided: 397 })
+    await page.evaluate((mode) => { window.__fake.rulesWrite.mode = mode }, outcome)
+    const beforeWrite = await callLog()
+    await throwAway.click()
+    if (refused) await section.getByText('Generated rule save refused.', { exact: true }).waitFor()
+    else await section.getByText(/^Rule saved\./).waitFor()
+    const reply = await rulesState()
+    const writeCalls = await callLog()
+    const expectedReply = refused
+      ? { rule: 'Usually keep', counts: ['63 75%', '21', '398'], readStatus: [], saveError: 'Generated rule save refused.' }
+      : { rule: 'Usually throw away', counts: ['66 75%', '22', '397'], readStatus: [], saveError: undefined }
+    const label = refused ? 'structured refusal' : 'successful save'
+    check('rules write: ' + label + ' uses the returned table without another read',
+      writeCalls.writes === beforeWrite.writes + 1 &&
+      writeCalls.reads === beforeWrite.reads &&
+      JSON.stringify(reply) === JSON.stringify(expectedReply), JSON.stringify(reply))
+    await releaseRead()
+    await settle()
+    const afterLateRead = await rulesState()
+    check('rules write: late read cannot replace the ' + label + ' table', JSON.stringify(afterLateRead) === JSON.stringify(expectedReply), JSON.stringify(afterLateRead))
+  }
 
   await page.evaluate((report) => {
     const { rulesRead, sorter, push } = window.__fake
