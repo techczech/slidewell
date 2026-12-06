@@ -30,10 +30,14 @@ const BLUE = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDw
 const work = createScratch('triage')
 const userData = join(work, 'userData')
 const wellRoot = join(work, 'well')
+const archiveRoot = join(work, 'archive')
 const source = join(work, 'source')
 const second = join(work, 'second') // a second capture source (watched)
 const desk = join(work, 'desktop') // Desktop-like source: screenshot-named files only
 mkdirSync(userData, { recursive: true })
+const ocr = join(archiveRoot, 'tools', 'ocr')
+mkdirSync(ocr, { recursive: true })
+writeFileSync(join(ocr, 'vision_ocr'), "#!/bin/sh\nprintf '{}\\n'\n", { mode: 0o700 })
 mkdirSync(join(source, 'sub'), { recursive: true }) // a subfolder, to prove recursive traversal
 writeFileSync(join(source, 'one.png'), Buffer.from(RED, 'base64'))
 writeFileSync(join(source, 'sub', 'two.png'), Buffer.from(BLUE, 'base64')) // nested
@@ -50,10 +54,18 @@ mkdirSync(desk, { recursive: true })
 writeFileSync(join(desk, 'holiday.png'), Buffer.from(RED, 'base64')) // not a screenshot name: must be ignored
 utimesSync(join(second, PRE), new Date('2010-01-01'), new Date('2010-01-01')) // oldest by mtime, so the original date ordering below is unchanged
 // pre-seed the config the app reads (isolated well + the fixture as the Triage source)
-writeFileSync(join(userData, 'config.json'), JSON.stringify({ wellRoot, screenshotRoot: source, captureSources: [{ path: second, namedOnly: false }, { path: desk, namedOnly: true }] }), 'utf8')
+writeFileSync(join(userData, 'config.json'), JSON.stringify({
+  archiveRoot,
+  wellRoot,
+  othersArchiveRoot: join(work, 'others'),
+  vaultRoot: join(work, 'vault'),
+  screenshotRoot: source,
+  captureSources: [{ path: second, namedOnly: false }, { path: desk, namedOnly: true }],
+  pictureSearch: { paused: true, includeWell: false }
+}), 'utf8')
 
 // SLIDEWELL_E2E_HIDDEN: runs in the background — no window shown, no Dock icon, no focus taken
-const app = await launchHidden(userData, join(work, 'home'))
+const app = await launchHidden(userData, join(work, 'home'), { isolatePreferences: true })
 let pass = false
 const result = {}
 try {
