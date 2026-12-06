@@ -1,18 +1,18 @@
 import { EventEmitter } from 'node:events'
-import { chmodSync, mkdirSync, mkdtempSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { AppHandle } from '../src/main/app-handle'
 import type { ScanOptions } from '../src/main/triage'
 
-const { scan, closeWatcher, chooseDirectory, showMessage } = vi.hoisted(() => ({ scan: vi.fn(), closeWatcher: vi.fn(), chooseDirectory: vi.fn(), showMessage: vi.fn() }))
+const { scan, closeWatcher, chooseDirectory, showMessage, readImage, ingest } = vi.hoisted(() => ({ scan: vi.fn(), closeWatcher: vi.fn(), chooseDirectory: vi.fn(), showMessage: vi.fn(), readImage: vi.fn(), ingest: vi.fn() }))
 const app = new EventEmitter()
 const handlers = new Map<string, Parameters<AppHandle>[1]>()
 vi.mock('electron', () => ({
   app,
   ipcMain: { handle: (channel: string, handler: Parameters<AppHandle>[1]) => handlers.set(channel, handler) },
-  clipboard: {},
+  clipboard: { readImage },
   dialog: { showOpenDialog: chooseDirectory, showMessageBox: showMessage }
 }))
 vi.mock('node:fs/promises', async (importOriginal) => ({
@@ -29,7 +29,7 @@ vi.mock('../src/main/source-watcher', () => ({
   createSourceWatcher: () => ({ setSources: () => undefined, close: closeWatcher })
 }))
 vi.mock('../src/main/triage', () => ({ scanTriageSource: scan }))
-vi.mock('../src/main/well', () => ({ ingestScreenshot: vi.fn() }))
+vi.mock('../src/main/well', () => ({ ingestScreenshot: ingest }))
 
 const { createCaptureSources } = await import('../src/main/capture-sources-ipc')
 type InstallDeps = Parameters<ReturnType<typeof createCaptureSources>['install']>[0]
@@ -39,7 +39,7 @@ const filesChanged = vi.fn()
 const isVisible = vi.fn(() => true)
 const isMinimized = vi.fn(() => false)
 const isDestroyed = vi.fn(() => false)
-const mainWindow = { webContents: { send }, isVisible, isMinimized, isDestroyed } as NonNullable<ReturnType<InstallDeps['getMainWindow']>>
+const mainWindow = { webContents: { send }, isVisible, isMinimized, isDestroyed } as unknown as NonNullable<ReturnType<InstallDeps['getMainWindow']>>
 const event = { sender: mainWindow.webContents } as Electron.IpcMainInvokeEvent
 const scanResult = { indexed: 1, total: 1, offline: 0 }
 
@@ -77,6 +77,8 @@ beforeEach(() => {
   filesChanged.mockClear()
   closeWatcher.mockClear()
   handlers.clear()
+  readImage.mockReset()
+  ingest.mockReset()
   chooseDirectory.mockReset()
   showMessage.mockReset().mockResolvedValue({ response: 0 })
 })
@@ -85,6 +87,7 @@ afterEach(() => {
   app.emit('will-quit')
   app.removeAllListeners()
   vi.useRealTimers()
+  vi.unstubAllEnvs()
   rmSync(scratch, { recursive: true, force: true })
 })
 
@@ -364,4 +367,52 @@ describe('capture folder choices reject SlideWell’s own storage', () => {
     }))
     expect(await handlers.get('settings:choose-screenshot-folder')!(event)).toBe(capture)
   })
+})
+
+it('stages two pasted captures from the same clock tick separately and keeps no clipboard copies', async () => {
+  vi.stubEnv('TMPDIR', scratch)
+  install({ captureSources: [] })
+  for (const text of ['generated first capture', 'generated second capture']) {
+    readImage.mockReturnValueOnce({ isEmpty: () => false, toPNG: () => Buffer.from(text) })
+  }
+  let release!: () => void
+  const bothStaged = new Promise<void>((resolve) => { release = resolve })
+  const paths: string[] = []
+  const observed: { text: string; mode: number }[] = []
+  ingest.mockImplementation(async (_archive, _well, path: string) => {
+    paths.push(path)
+    if (paths.length === 2) release()
+    await bothStaged
+    const text = readFileSync(path, 'utf8')
+    observed.push({ text, mode: statSync(path).mode & 0o777 })
+    return { id: text }
+  })
+
+  const paste = handlers.get('well:add-from-clipboard')!
+  expect(await Promise.all([paste(event), paste(event)])).toEqual([
+    { id: 'generated first capture' }, { id: 'generated second capture' }
+  ])
+  expect(new Set(paths).size).toBe(2)
+  expect(observed).toEqual([
+    { text: 'generated first capture', mode: 0o600 }, { text: 'generated second capture', mode: 0o600 }
+  ])
+  expect(paths.every((path) => !existsSync(path))).toBe(true)
+})
+
+it('removes its clipboard stage after an import error and keeps unrelated scratch bytes', async () => {
+  vi.stubEnv('TMPDIR', scratch)
+  install({ captureSources: [] })
+  const unrelated = join(scratch, 'previous-paste.png')
+  writeFileSync(unrelated, 'invented unrelated file')
+  readImage.mockReturnValue({ isEmpty: () => false, toPNG: () => Buffer.from('invented new image') })
+  let staged = ''
+  ingest.mockImplementation(async (_archive, _well, path: string) => {
+    staged = path
+    expect(readFileSync(path, 'utf8')).toBe('invented new image')
+    throw new Error('test refuses the well write')
+  })
+  expect(await handlers.get('well:add-from-clipboard')!(event)).toBeNull()
+  expect(staged).not.toBe('')
+  expect(existsSync(staged)).toBe(false)
+  expect(readFileSync(unrelated, 'utf8')).toBe('invented unrelated file')
 })
