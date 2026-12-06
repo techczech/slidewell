@@ -395,8 +395,8 @@ function storeBackend(store: StoreName): 'local' | 'r2' {
 // How to fetch a swarchive path that is not here: for an R2-backed store with credentials, from R2 into the
 // local store dir (which doubles as the cache); else null. swarchive-guard.ts serveSwFile decides whether it may
 // write there at all (real path of the nearest existing folder under an allowed root); fetchFromR2 re-checks the
-// folder after the download and renames the bytes into place, so a link planted meanwhile is replaced, not
-// written through. Never deletes anything.
+// same physical folder after the download and publishes by exclusive link, so a link planted meanwhile or a
+// replaced folder is refused, not written through. Never deletes anything.
 function r2FetcherFor(abs: string): ((dest: string) => Promise<boolean>) | null {
   const s = pickStore(storageRoots(), abs)
   if (!s || storeBackend(s.store) !== 'r2') return null
