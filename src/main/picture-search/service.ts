@@ -58,6 +58,8 @@ export class PictureSearchService {
   private indexer: Indexer
   private images: ImageEnumerator
   private estimateCache: PictureSearchStatus['estimate'] = null
+  private archiveChoiceVersion = 0
+  private archiveChoiceError: string | null = null
   private downloading: AbortController | null = null
   private download: PictureSearchStatus['download'] = null
   private error: string | null = null
@@ -120,17 +122,19 @@ export class PictureSearchService {
     return this.engine
   }
 
-  /** Slide rows belong to one archive root; a different root drops them (store and memory). */
   /** Slide rows belong to one canonical archive root; another root drops them (store and memory). */
   private bindArchive(canon: string): void {
     for (const id of this.openStore().useArchiveRoot(canon)) this.engine?.forget(id)
+    this.archiveChoiceError = null
   }
 
   status(): PictureSearchStatus {
     const st = modelState(this.dir())
     const index = this.indexer.state()
     const paused = Boolean(this.deps.settings().paused)
-    const shown: IndexProgress = index
+    const shown: IndexProgress = this.archiveChoiceError === null
+      ? index
+      : { phase: 'error', error: this.archiveChoiceError, done: 0, total: 0, failed: 0, secondsLeft: null }
     return {
       model: this.downloading ? 'downloading' : st,
       modelBytes: MODEL_TOTAL_BYTES,
@@ -154,7 +158,9 @@ export class PictureSearchService {
 
   /** Count what would be indexed (local disk only) for the Settings note. */
   async estimate(): Promise<PictureSearchStatus['estimate']> {
+    const version = this.archiveChoiceVersion
     const { items } = await this.images.enumerate()
+    if (version !== this.archiveChoiceVersion) return null
     const slides = items.filter((i) => i.kind === 'slide').length
     const well = items.length - slides
     this.estimateCache = { slides, wellImages: well, text: estimateText(items.length) }
@@ -250,6 +256,20 @@ export class PictureSearchService {
     this.poke()
   }
 
+  /** The picker already saved its choice. A refused bind is an index error and can be retried. */
+  refreshArchiveChoice(): void {
+    this.archiveChoiceVersion++
+    this.archiveChoiceError = null
+    try {
+      this.pokeArchive()
+    } catch (error) {
+      this.images.invalidate()
+      this.estimateCache = null
+      this.archiveChoiceError = error instanceof Error ? error.message : String(error)
+      this.push(true)
+    }
+  }
+
   /** The model is on disk and verified (nothing else can embed). */
   modelReady(): boolean {
     return modelState(this.dir()) === 'ready'
@@ -292,9 +312,13 @@ export class PictureSearchService {
   }
 
   /** The main-process query: text → ranked ids, or a stored image id → similar ids. Scores are cosines. */
-  pictureQuery(q: PictureQuery, opts?: QueryOptions): Promise<Scored[]> {
+  async pictureQuery(q: PictureQuery, opts?: QueryOptions): Promise<Scored[]> {
+    const version = this.archiveChoiceVersion
+    if (this.archiveChoiceError !== null) throw new Error(this.archiveChoiceError)
     this.queries++
-    return this.openEngine().pictureQuery(q, opts)
+    const results = await this.openEngine().pictureQuery(q, opts)
+    if (version !== this.archiveChoiceVersion) throw new Error('The archive folder changed during Picture Search.')
+    return results
   }
 
   /**
@@ -353,10 +377,12 @@ export class PictureSearchService {
         if (!store || !this.modelReady()) throw new Error('Picture index unavailable')
         return restartWork.run(async () => {
           if ('text' in query) return this.pictureQuery(query, { limit: FINDER_RANK_LIMIT, allow: finderAllows(scope) })
+          const version = this.archiveChoiceVersion
+          if (this.archiveChoiceError !== null) throw new Error(this.archiveChoiceError)
           related ??= createRelatedRanker(store.file)
           this.queries++
           const hits = await related.query(query.imageId, scope)
-          if (!ready()) throw new Error('Picture index unavailable')
+          if (!ready() || version !== this.archiveChoiceVersion) throw new Error('Picture index unavailable')
           return hits
         })
       },

@@ -505,6 +505,8 @@ export function useSearchView({
     const picked = await window.sw.settings.chooseArchive()
     if (picked) {
       setArchivePath(picked)
+      setReadState('loading')
+      setReadAttempt((attempt) => attempt + 1)
       const ok = await window.sw.archive.available()
       setArchiveOk(ok)
       if (ok) setCategories(await window.sw.archive.categories())
