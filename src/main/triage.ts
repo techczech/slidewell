@@ -239,25 +239,51 @@ export async function getTriageDecision(wellRoot: string, hash: string): Promise
   return r[0] ? { state: r[0].state, decidedAt: r[0].decided_at ?? null, wellId: r[0].well_id ?? null } : null
 }
 
-/**
- * Write one decision exactly (review keep/throwaway, undo restoring the prior row, Empty Bin's
- * 'emptied' marker), or forget it with null. The review screen writes his choices through here,
- * the same table the Triage panel uses; the sorter never calls it.
- */
+const CLEAR_DECISION = "DELETE FROM triage_decisions WHERE hash = ? AND state != 'emptied'"
+const WRITE_DECISION = `INSERT INTO triage_decisions (hash, state, decided_at, well_id) VALUES (?, ?, ?, ?)
+  ON CONFLICT(hash) DO UPDATE SET state = excluded.state, decided_at = excluded.decided_at, well_id = excluded.well_id
+  WHERE triage_decisions.state != 'emptied'`
+
+/** Write one Review decision exactly; the same table serves the Triage panel. */
 export async function putTriageDecision(wellRoot: string, hash: string, row: TriageDecisionRow | null): Promise<void> {
   await ensureTriage(wellRoot)
   const db = triageDb(wellRoot)
-  // never over an 'emptied' marker (permanent)
-  if (!row) {
-    await run(db, "DELETE FROM triage_decisions WHERE hash = ? AND state != 'emptied'", [hash])
-    return
+  if (row) {
+    await run(db, WRITE_DECISION, [hash, row.state, row.decidedAt, row.wellId])
+  } else {
+    await run(db, CLEAR_DECISION, [hash])
   }
-  await run(
-    db,
-    `INSERT INTO triage_decisions (hash, state, decided_at, well_id) VALUES (?, ?, ?, ?)
-     ON CONFLICT(hash) DO UPDATE SET state = excluded.state, decided_at = excluded.decided_at, well_id = excluded.well_id WHERE triage_decisions.state != 'emptied'`,
-    [hash, row.state, row.decidedAt, row.wellId]
-  )
+}
+
+/** Restore the saved decision and sorter mark from one Review action as a pair. */
+export function restoreReviewAnswer(
+  wellRoot: string,
+  hash: string,
+  decision: TriageDecisionRow | null,
+  answer: { answer: string; answeredAt: string; picture: string | null } | null
+): void {
+  const db = new DatabaseSync(triageDb(wellRoot))
+  try {
+    db.exec('PRAGMA busy_timeout=5000; BEGIN IMMEDIATE')
+    try {
+      if (db.prepare("SELECT 1 FROM triage_decisions WHERE hash = ? AND state = 'emptied'").get(hash)) {
+        throw new Error('This screenshot was emptied from the Bin.')
+      }
+      if (decision) {
+        db.prepare(WRITE_DECISION).run(hash, decision.state, decision.decidedAt, decision.wellId)
+      } else {
+        db.prepare(CLEAR_DECISION).run(hash)
+      }
+      db.prepare('UPDATE sorter_proposals SET answer = ?, answered_at = ?, answered_picture = ? WHERE hash = ?')
+        .run(answer?.answer ?? null, answer?.answeredAt ?? null, answer?.picture ?? null, hash)
+      db.exec('COMMIT')
+    } catch (error) {
+      db.exec('ROLLBACK')
+      throw error
+    }
+  } finally {
+    db.close()
+  }
 }
 
 /**
@@ -266,14 +292,16 @@ export async function putTriageDecision(wellRoot: string, hash: string, row: Tri
  * hash, the text read from the picture and every other column stay as the scan wrote them (a later scan of a changed
  * file rewrites the row as usual). Returns how many rows changed. No file is read or touched.
  */
-export function setTriageOffline(wellRoot: string, source: string, relPath: string, offline: boolean): number {
+export function setTriageOffline(wellRoot: string, source: string, relPath: string, offline: boolean, hash: string | null = null): number {
   const file = triageDb(wellRoot)
   if (!existsSync(file)) return 0
   const db = new DatabaseSync(file)
   try {
     db.exec('PRAGMA busy_timeout=5000;')
     const flag = offline ? '1' : '0'
-    const r = db.prepare('UPDATE triage_fts SET offline = ? WHERE source = ? AND rel_path = ? AND offline IS NOT ?').run(flag, source, relPath, flag)
+    const r = db.prepare(`UPDATE triage_fts SET offline = ?
+      WHERE source = ? AND rel_path = ? AND offline IS NOT ? AND (? IS NULL OR hash = ?)`)
+      .run(flag, source, relPath, flag, hash, hash)
     return Number(r.changes)
   } finally {
     db.close()

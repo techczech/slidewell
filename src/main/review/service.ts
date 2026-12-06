@@ -25,7 +25,7 @@ import type { ReviewActResult, ReviewAnswersSince, ReviewDownloadProgress, Revie
 import { blindRescue, BLIND_SINCE_DEFAULT, kindOf } from './rescue'
 import { CARDS_MAX, compareKeys, HASH, inSure, keysetPage, parseSure, pileKey, pileOf, planAction, summarise, teachKey, BIN_AFTER_DAYS, type PileKey, type SureRange, type PileView, type ReviewAction } from './piles'
 import { newestFirst, readReviewRows, timeOf, type ReviewRow } from './store'
-import { putTriageDecision, promoteTriageHashes, setTriageOffline, writeEmptiedMarkers, type PromoteResult, type TriageDecisionRow } from '../triage'
+import { putTriageDecision, promoteTriageHashes, restoreReviewAnswer, setTriageOffline, writeEmptiedMarkers, type PromoteResult, type TriageDecisionRow } from '../triage'
 import { downloadTargets, type DownloadLoopDeps, type DownloadTarget } from './download'
 import { checkedReviewWell, reviewWellToken, sameReviewWell, type ReviewWell } from './well-identity'
 import { NotOnMacCache } from './not-on-mac-cache'
@@ -62,7 +62,7 @@ export type ReviewDeps = {
   download?: DownloadLoopDeps['download']
   downloadTimeoutMs?: number
   /** Record a file's state on its scan row; default triage.ts setTriageOffline. */
-  setOffline?: (wellRoot: string, rowSource: string, relPath: string, offline: boolean) => unknown
+  setOffline?: (wellRoot: string, rowSource: string, relPath: string, offline: boolean, hash: string) => unknown
   /** Progress of Download them, after each file (index.ts sends it to the window). */
   downloadProgress?: (p: ReviewDownloadProgress) => void
   /** Download them brought files onto this Mac (re-list Triage, poke picture search). Not an answer. */
@@ -374,8 +374,10 @@ export class ReviewService {
     const fetching = { ctl, progress: { running: true, total: 0, current: 0, done: 0, failed: 0 } as ReviewDownloadProgress }
     this.fetching = fetching
     try {
-      const targets = await this.serial(() => this.downloadList(this.sureOf(sure)))
-      const wellRoot = this.deps.wellRoot()
+      const { targets, well } = await this.serial(() => ({
+        well: checkedReviewWell(this.deps.wellRoot()),
+        targets: this.downloadList(this.sureOf(sure))
+      }))
       const setOffline = this.deps.setOffline ?? setTriageOffline
       const r = await downloadTargets(
         targets,
@@ -384,7 +386,11 @@ export class ReviewService {
           download: this.deps.download,
           dataless: this.deps.dataless,
           timeoutMs: this.deps.downloadTimeoutMs,
-          setOffline: (t, offline) => setOffline(wellRoot, t.rowSource, t.relPath, offline)
+          setOffline: (t, offline) => {
+            if (well && sameReviewWell(well, checkedReviewWell(well.path))) {
+              setOffline(well.path, t.rowSource, t.relPath, offline, t.hash)
+            }
+          }
         },
         {
           signal: ctl.signal,
@@ -499,8 +505,7 @@ export class ReviewService {
       // A well copy that the undone Keep created is left in place, and so is its well record: review
       // never deletes a file or a record. The decision goes back; the copy simply stays in the well.
       try {
-        await putTriageDecision(e.well.path, e.hash, e.prior)
-        this.withSorterStore((s) => s.setAnswer(e.hash, e.priorAnswer), e.well.path)
+        restoreReviewAnswer(e.well.path, e.hash, e.prior, e.priorAnswer)
       } catch {
         return { ok: false, hash: e.hash, message: 'Undo did not go through; press ⌘Z to try again.' }
       }
