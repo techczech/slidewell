@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto'
-import { linkSync, lstatSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync, type BigIntStats } from 'node:fs'
+import { closeSync, fsyncSync, linkSync, lstatSync, mkdirSync, openSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync, type BigIntStats } from 'node:fs'
 import { dirname, join } from 'node:path'
 
 const CONFIG_FILE = 'config.json'
@@ -25,10 +25,16 @@ function revision(stat: BigIntStats | undefined): string {
   return stat ? [stat.dev, stat.ino, stat.size, stat.mtimeNs, stat.ctimeNs].join(':') : ''
 }
 
-function withStagedFile(path: string, bytes: Buffer, publish: (tmp: string) => void): void {
+export function withStagedFile(path: string, bytes: Buffer, publish: (tmp: string) => void): void {
   const tmp = `${path}.${process.pid}.${randomUUID()}.tmp`
+  const fd = openSync(tmp, 'wx', 0o600)
   try {
-    writeFileSync(tmp, bytes, { mode: 0o600, flag: 'wx', flush: true })
+    try {
+      writeFileSync(fd, bytes)
+      fsyncSync(fd)
+    } finally {
+      closeSync(fd)
+    }
     publish(tmp)
   } finally {
     rmSync(tmp, { force: true })
