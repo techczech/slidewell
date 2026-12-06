@@ -1,7 +1,7 @@
 import { describe, it, expect, afterEach, vi } from 'vitest'
 import { linkSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { basename, join } from 'node:path'
 import { fetchFromR2 } from '../src/main/storage'
 
 // writeSync passes through to the real one unless a test sets `shortWrite`: then the first call writes only half
@@ -183,6 +183,30 @@ it('refuses a cache fetch if its destination folder is replaced at the same path
   expect(readdirSync(folder)).toEqual(['new.txt'])
   expect(readFileSync(join(folder, 'new.txt'), 'utf8')).toBe('generated replacement folder')
   expect(readFileSync(join(previous, 'old.txt'), 'utf8')).toBe('generated previous folder')
+})
+
+it('leaves both stage files alone if the staging directory is replaced before cleanup', async () => {
+  const root = scratch()
+  const folder = join(root, 'stage-folder')
+  const previous = join(root, 'previous-stage-folder')
+  const dest = join(folder, 'made-up.png')
+  const downloaded = Buffer.from('generated download')
+  const replacement = Buffer.from('generated replacement file')
+  mkdirSync(folder)
+  stubDownload(downloaded)
+  vi.mocked(linkSync).mockImplementation((stage) => {
+    renameSync(folder, previous)
+    mkdirSync(folder)
+    writeFileSync(join(folder, basename(String(stage))), replacement)
+    throw Object.assign(new Error('fixture has no hard links'), { code: 'ENOTSUP' })
+  })
+
+  expect(await fetchFromR2(cfg, creds, 'slidewell/well/stage-folder/made-up.png', dest, [root])).toBe(false)
+  const [stage] = readdirSync(previous)
+  expect(stage).toMatch(/^\.sw-.*\.part$/)
+  expect(readdirSync(folder)).toEqual([stage])
+  expect(readFileSync(join(folder, stage))).toEqual(replacement)
+  expect(readFileSync(join(previous, stage))).toEqual(downloaded)
 })
 
 it('ties a new nested cache folder to the authorised ancestor', async () => {
