@@ -46,11 +46,17 @@ export async function ensureWell(root: string): Promise<void> {
  * No 'emptied' marker can predate this table (Empty Bin arrived with it), and every item emptied from
  * now on got its well_sources row at ingest, so the backfill misses nothing that hiding depends on.
  */
-const sourcesReady = new Set<string>()
+const sourcesReady = new Map<string, string>()
 const BACKFILL_FLAG = 'well_sources_backfilled'
+function sourceDatabaseIdentity(db: string): string | undefined {
+  const stat = fileStat(db)
+  return stat?.isFile() ? `${stat.dev}:${stat.ino}` : undefined
+}
+
 async function ensureWellSources(root: string): Promise<void> {
-  if (sourcesReady.has(root)) return
   const db = wellDb(root)
+  const before = sourceDatabaseIdentity(db)
+  if (before !== undefined && sourcesReady.get(root) === before) return
   await run(
     db,
     `CREATE TABLE IF NOT EXISTS well_sources (well_id TEXT NOT NULL, source_hash TEXT NOT NULL, PRIMARY KEY (well_id, source_hash));
@@ -79,7 +85,9 @@ async function ensureWellSources(root: string): Promise<void> {
       await run(db, `INSERT OR IGNORE INTO well_meta (key, value) VALUES ('${BACKFILL_FLAG}', ?)`, [at])
     }
   }
-  sourcesReady.add(root)
+  const after = sourceDatabaseIdentity(db)
+  // Cache only when schema preparation started and finished on the same database.
+  if (before !== undefined && before === after) sourcesReady.set(root, before)
 }
 
 /** Link a well id to a source content hash (ingest; and Triage promote, with its decision key). */
