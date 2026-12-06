@@ -171,14 +171,13 @@ export class VectorStore {
    * dropped too. `root` must be canonical (canonicalRoot), so other spellings of one folder match.
    */
   useArchiveRoot(root: string): string[] {
-    const current = this.meta()[SLIDE_ROOT_KEY]
-    let dropped: string[] = []
-    if (current !== root) {
-      dropped = (this.db.prepare("SELECT id FROM vectors WHERE kind = 'slide'").all() as Array<{ id: string }>).map((r) => r.id)
+    return this.tx(() => {
+      if (this.meta()[SLIDE_ROOT_KEY] === root) return []
+      const dropped = (this.db.prepare("SELECT id FROM vectors WHERE kind = 'slide'").all() as Array<{ id: string }>).map((row) => row.id)
       this.db.exec("DELETE FROM vectors WHERE kind = 'slide'; DELETE FROM failures WHERE id LIKE 'slide:%';")
-    }
-    if (current !== root) this.db.prepare('INSERT INTO meta (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value').run(SLIDE_ROOT_KEY, root)
-    return dropped
+      this.db.prepare('INSERT INTO meta (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value').run(SLIDE_ROOT_KEY, root)
+      return dropped
+    })
   }
 
   meta(): Record<string, string> {
