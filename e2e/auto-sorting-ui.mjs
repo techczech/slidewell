@@ -7,6 +7,7 @@
 //
 // Run: node e2e/auto-sorting-ui.mjs      Screenshots: only when SLIDEWELL_AUTOSORT_SCREENS names a folder
 import { finish, recordFailure } from './support/result.mjs'
+import { checkRulesReads } from './support/rules-reads.mjs'
 import { checkSendOutcomes } from './support/send-outcomes.mjs'
 import { checkSortNowOutcomes } from './support/sort-now-outcomes.mjs'
 import { createServer } from 'vite'
@@ -94,6 +95,7 @@ function installFake() {
     apps: apps.map((a) => ({ app: a.app, kept: a.kept, keptShare: a.kept + a.thrownAway ? a.kept / (a.kept + a.thrownAway) : null, thrownAway: a.thrownAway, undecided: a.undecided, builtIn: a.builtIn, rule: a.rule, suggestion: suggest(a) })),
     builtIn: { keep: ['Claude or ChatGPT answer', 'Slides on screen', 'Looks like a chart'], throwaway: ['TalkWeaver, WriteFlex or SlideWell screen', 'Terminal window', 'System Settings window', 'Finder window'] }
   })
+  const rulesRead = { mode: 'normal', calls: 0, held: [] }
   const appOf = (name) => apps.find((a) => a.app.toLowerCase() === String(name).trim().toLowerCase())
   const appCounts = (state) =>
     apps
@@ -147,7 +149,7 @@ function installFake() {
     return snap()
   }
   window.__fake = {
-    learning, sorter, cloud, calls, push, apps, decisions, runDefs, bulk,
+    learning, sorter, cloud, calls, push, apps, decisions, runDefs, bulk, rulesRead,
     install(sw) {
       sw.sorter = {
         status: async () => ({ ...sorter }),
@@ -180,7 +182,16 @@ function installFake() {
         sort: async () => { calls.sort++; return { ok: true, sorted: 630, counts: { keep: 300, throwaway: 250, doubtful: 80 }, periodPhrase: ' from the last 30 days' } },
         setPeriod: async (p) => { sorter.period = p; cloud.period = p; sorter.undecided = { period: p, inPeriod: p === 'all' ? null : 100, all: 1482 }; push(); return { ok: true, period: p } },
         cancel: async () => { calls.cancel++ },
-        goesBy: async () => goesBy(),
+        goesBy: async () => {
+          rulesRead.calls++
+          const snapshot = goesBy()
+          if (rulesRead.mode === 'refuse') throw new Error('Generated rules read refused')
+          if (rulesRead.mode === 'empty') return { ...snapshot, apps: [] }
+          if (rulesRead.mode === 'hold') {
+            return new Promise((resolve, reject) => rulesRead.held.push({ resolve: () => resolve(snapshot), reject }))
+          }
+          return snapshot
+        },
         setAppRule: async (app, rule) => {
           calls.setAppRule.push([app, rule])
           const a = appOf(app)
@@ -253,6 +264,14 @@ function installFake() {
   }
 }
 
+async function mountFake(page) {
+  await page.addInitScript(installFake)
+  await page.addInitScript(() => {
+    let real
+    Object.defineProperty(window, 'sw', { configurable: true, get: () => real, set: (v) => { real = v; window.__fake.install(v) } })
+  })
+}
+
 const server = await createServer({ configFile: false, root, plugins: [react()], logLevel: 'error', server: { host: '127.0.0.1', port: 0 } })
 let browser
 try {
@@ -263,11 +282,14 @@ try {
   const page = await browser.newPage({ viewport: { width: 1440, height: 900 }, deviceScaleFactor: 1 })
   const errors = []
   page.on('pageerror', (e) => errors.push(e.message))
-  await page.addInitScript(installFake)
-  await page.addInitScript(() => {
-    let real
-    Object.defineProperty(window, 'sw', { configurable: true, get: () => real, set: (v) => { real = v; window.__fake.install(v) } })
-  })
+  await mountFake(page)
+  const rulesPage = await browser.newPage({ viewport: { width: 1440, height: 900 } })
+  await mountFake(rulesPage)
+  try {
+    await checkRulesReads(rulesPage, url, check)
+  } finally {
+    await rulesPage.close()
+  }
   await page.goto(url + '?reviewUnsure=6')
   await page.waitForSelector('.view-switch')
   const fake = (fn, arg) => page.evaluate(fn, arg)
