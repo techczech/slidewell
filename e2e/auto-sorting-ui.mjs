@@ -196,6 +196,7 @@ function installFake() {
         setAppRule: async (app, rule) => {
           calls.setAppRule.push([app, rule])
           if (rulesWrite.mode === 'throw') throw new Error('Generated rules save threw')
+          if (rulesWrite.mode === 'refuse') return { ok: false, error: 'Generated rule save refused.', goesBy: goesBy() }
           const a = appOf(app)
           if (!a || !(rule === null || rule === 'keep' || rule === 'throwaway')) return { ok: false, error: 'That is not a rule the sorter knows.', goesBy: goesBy() }
           a.rule = rule

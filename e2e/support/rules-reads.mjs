@@ -134,6 +134,73 @@ export async function checkRulesReads(page, url, check) {
     check('rules save throw: late refresh ' + outcome + ' cannot change the rules state', JSON.stringify(settled) === JSON.stringify(expected), JSON.stringify({ expected, actual: settled }))
   }
 
+  const setBrightloom = (changes) => page.evaluate((patch) => {
+    Object.assign(window.__fake.apps.find((a) => a.app === 'Brightloom'), patch)
+  }, changes)
+  const callLog = () => page.evaluate(() => ({
+    reads: window.__fake.rulesRead.calls,
+    writes: window.__fake.calls.setAppRule.length,
+    actions: JSON.stringify(window.__fake.calls)
+  }))
+  const releaseRead = () => page.evaluate(() => window.__fake.rulesRead.held.shift().resolve())
+  const refreshStatus = 'Refreshing the sorter rules…'
+  const saveRefusal = 'The rule was not saved.'
+
+  // Start the recovery checks from a settled table even when the ordering probe fails.
+  await reload('normal')
+  const beforeRefresh = await rulesState()
+  await setBrightloom({ rule: 'keep', kept: 57, thrownAway: 19, undecided: 400 })
+  await reload('hold')
+  const pending = await rulesState()
+  const expectedPending = { ...beforeRefresh, readStatus: [refreshStatus] }
+  check('rules refresh after a thrown save: shows progress alongside the retained table',
+    JSON.stringify(pending) === JSON.stringify(expectedPending), JSON.stringify(pending))
+  await releaseRead()
+  await section.getByText(refreshStatus, { exact: true }).waitFor({ state: 'hidden' })
+  const refreshed = await rulesState()
+  const expectedRefresh = { rule: 'Usually keep', counts: ['57 75%', '19', '400'], readStatus: [], saveError: saveRefusal }
+  check('rules refresh after a thrown save: the current reply updates the rule and counts and ends progress',
+    JSON.stringify(refreshed) === JSON.stringify(expectedRefresh), JSON.stringify(refreshed))
+
+  await reload('refuse')
+  await setBrightloom({ kept: 60, thrownAway: 20, undecided: 399 })
+  await page.evaluate(() => { window.__fake.rulesRead.mode = 'normal' })
+  const beforeRecovery = await callLog()
+  await retry.click()
+  await retry.waitFor({ state: 'hidden' })
+  const recovered = await rulesState()
+  const expectedRecovery = { ...expectedRefresh, counts: ['60 75%', '20', '399'] }
+  const recoveryCalls = await callLog()
+  check('rules Retry after a thrown save: reads once and clears the read warning',
+    recoveryCalls.reads === beforeRecovery.reads + 1 &&
+    recoveryCalls.actions === beforeRecovery.actions &&
+    JSON.stringify(recovered) === JSON.stringify(expectedRecovery), JSON.stringify(recovered))
+
+  for (const outcome of ['refuse', 'normal']) {
+    await reload('hold')
+    const refused = outcome === 'refuse'
+    await setBrightloom(refused ? { kept: 63, thrownAway: 21, undecided: 398 } : { kept: 66, thrownAway: 22, undecided: 397 })
+    await page.evaluate((mode) => { window.__fake.rulesWrite.mode = mode }, outcome)
+    const beforeWrite = await callLog()
+    await throwAway.click()
+    if (refused) await section.getByText('Generated rule save refused.', { exact: true }).waitFor()
+    else await section.getByText(/^Rule saved\./).waitFor()
+    const reply = await rulesState()
+    const writeCalls = await callLog()
+    const expectedReply = refused
+      ? { rule: 'Usually keep', counts: ['63 75%', '21', '398'], readStatus: [], saveError: 'Generated rule save refused.' }
+      : { rule: 'Usually throw away', counts: ['66 75%', '22', '397'], readStatus: [], saveError: undefined }
+    const label = refused ? 'structured refusal' : 'successful save'
+    check('rules write: ' + label + ' uses the returned table without another read',
+      writeCalls.writes === beforeWrite.writes + 1 &&
+      writeCalls.reads === beforeWrite.reads &&
+      JSON.stringify(reply) === JSON.stringify(expectedReply), JSON.stringify(reply))
+    await releaseRead()
+    await settle()
+    const afterLateRead = await rulesState()
+    check('rules write: late read cannot replace the ' + label + ' table', JSON.stringify(afterLateRead) === JSON.stringify(expectedReply), JSON.stringify(afterLateRead))
+  }
+
   await page.evaluate((report) => {
     const { rulesRead, sorter, push } = window.__fake
     rulesRead.mode = 'refuse'
