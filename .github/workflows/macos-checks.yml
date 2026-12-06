@@ -28,6 +28,7 @@ jobs:
       - name: Fetch and verify App Patterns packages
         run: node scripts/fetch-app-patterns.mjs
       - name: Install dependencies
+        id: dependencies
         run: npm ci
       - name: Check the system SQLite CLI
         id: sqlite
@@ -38,3 +39,10 @@ jobs:
         # Report unit results even when typechecking fails, provided setup succeeded.
         if: ${{ !cancelled() && steps.sqlite.outcome == 'success' }}
         run: npm test
+      - name: Install Playwright Chromium headless shell
+        if: ${{ github.event_name == 'pull_request' && !cancelled() && steps.dependencies.outcome == 'success' }}
+        id: browser
+        run: ./node_modules/.bin/playwright install --only-shell chromium
+      - name: Run Auto sorting renderer journey
+        if: ${{ !cancelled() && steps.browser.outcome == 'success' }}
+        run: npm run test:auto-sorting-ui
