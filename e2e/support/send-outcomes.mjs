@@ -9,6 +9,15 @@ export async function checkSendOutcomes(page, check) {
   const refused = 'The batch expired before it was sent. Press Sort now again.'
   const marker = 'Invented lost send reply'
   const unknown = 'Could not confirm whether the screenshots were sent. To try again, press Sort now and review the new batch.'
+  const lostReply = { level: 'warning', text: '[sorter-cloud] Confirmed send reply unavailable.', args: 1 }
+  const diagnostics = []
+  const recordDiagnostic = (entry) => {
+    const level = entry.type()
+    if (level === 'warning' || level === 'error') {
+      diagnostics.push({ level, text: entry.text(), args: entry.args().length })
+    }
+  }
+  const takeDiagnostics = () => diagnostics.splice(0)
 
   await page.evaluate(({ refused, marker }) => {
     const { cloud } = window.sw
@@ -37,10 +46,13 @@ export async function checkSendOutcomes(page, check) {
     }
   }, { refused, marker })
 
+  page.on('console', recordDiagnostic)
   await sort.click()
   await send.click()
   await result.filter({ hasText: refused }).waitFor()
   check('A resolved send refusal shows the service summary', (await result.innerText()) === refused && (await confirm.count()) === 0)
+  const refusalDiagnostics = takeDiagnostics()
+  check('A resolved send refusal emits no warning or error', refusalDiagnostics.length === 0, JSON.stringify(refusalDiagnostics))
 
   await period.selectOption('7d')
   await page.evaluate(() => { window.__fake.sendAttempt.outcome = 'held' })
@@ -87,6 +99,9 @@ export async function checkSendOutcomes(page, check) {
     `status: ${visible ?? '(absent)'} | unhandled rejection: ${afterFailure.escaped ?? '(none)'}`)
   check('A rejected send leaves Sort now available without sending again', await canSort() && (await confirm.count()) === 0 &&
     JSON.stringify(afterFailure.sent) === JSON.stringify(held.sent), JSON.stringify(afterFailure))
+  const rejectionDiagnostics = takeDiagnostics()
+  check('A rejected send emits one local warning with no payload',
+    JSON.stringify(rejectionDiagnostics) === JSON.stringify([lostReply]), JSON.stringify(rejectionDiagnostics))
 
   await period.selectOption('90d')
   await page.evaluate(() => { window.__fake.sendAttempt.outcome = 'resolved' })
@@ -103,6 +118,9 @@ export async function checkSendOutcomes(page, check) {
   const afterConfirm = await state()
   check('The new confirmation sends only the fresh token and shows its summary',
     JSON.stringify(afterConfirm.sent) === JSON.stringify([...beforeConfirm.sent, batch.token]), JSON.stringify(afterConfirm))
+  const successDiagnostics = takeDiagnostics()
+  check('A successful send emits no warning or error', successDiagnostics.length === 0, JSON.stringify(successDiagnostics))
+  page.off('console', recordDiagnostic)
 
   await period.selectOption('30d')
   await page.evaluate(() => {
