@@ -1,4 +1,4 @@
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, expect, it } from 'vitest'
@@ -23,7 +23,11 @@ function fixture() {
     writeFileSync(filename, raw)
     return { filename, raw }
   }
-  return { archive, cache, deck }
+  const extractedIdentity = (): string => {
+    const info = statSync(join(archive, 'extracted'), { bigint: true })
+    return `${info.dev}:${info.ino}`
+  }
+  return { archive, cache, deck, extractedIdentity }
 }
 
 it('uses the readable decks if one presentation carries non-text metadata fields', () => {
@@ -38,10 +42,10 @@ it('uses the readable decks if one presentation carries non-text metadata fields
 })
 
 it.each([null, { readable: { title: 3, filename: null } }])('rebuilds a malformed cached metadata index (%j)', (index) => {
-  const { archive, cache, deck } = fixture()
+  const { archive, cache, deck, extractedIdentity } = fixture()
   deck('readable', { title: 'Generated lesson', source_file: 'invented.pptx' })
   writeFileSync(join(cache, 'deck-meta-cache.json'), JSON.stringify({
-    version: 4, newestMtimeMs: 9e12, archiveRoot: archive, owners: '["fixture"]', index
+    version: 5, extractedIdentity: extractedIdentity(), newestMtimeMs: 9e12, archiveRoot: archive, owners: '["fixture"]', index
   }))
   const readable = loadDeckMeta(archive, cache)
   expect(readable).not.toBeNull()
@@ -49,15 +53,15 @@ it.each([null, { readable: { title: 3, filename: null } }])('rebuilds a malforme
   expect(readable.readable.title).toBe('Generated lesson')
 })
 
-it('retains a readable version-four cache and its existing ownership and date fields', () => {
-  const { archive, cache, deck } = fixture()
+it('retains a readable bound cache and its existing ownership and date fields', () => {
+  const { archive, cache, deck, extractedIdentity } = fixture()
   deck('readable', { title: 'Generated source title' })
   const filename = join(cache, 'deck-meta-cache.json')
   const cachedDeck = {
     title: 'Generated cached title', date: '2026-05-06', dateSource: 'created', created: '2026-05-06',
     modified: null, filename: 'invented.pptx', sourcePath: '', ownership: 'mine', author: 'Fixture', category: 'Example'
   }
-  const content = JSON.stringify({ version: 4, newestMtimeMs: 9e12, archiveRoot: archive, owners: '["fixture"]', index: { readable: cachedDeck } }, null, 2)
+  const content = JSON.stringify({ version: 5, extractedIdentity: extractedIdentity(), newestMtimeMs: 9e12, archiveRoot: archive, owners: '["fixture"]', index: { readable: cachedDeck } }, null, 2)
   writeFileSync(filename, content)
   expect(loadDeckMeta(archive, cache)).toEqual({ readable: cachedDeck })
   expect(readFileSync(filename, 'utf8')).toBe(content)
