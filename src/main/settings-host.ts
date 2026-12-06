@@ -19,11 +19,11 @@ import { libraryFolderRule } from './settings-rules'
 export const CUSTOM_PAGES = ['picture-search', 'sorter-service', 'capture-sources', 'backlog-import', 'sync', 'requirements'] as const
 
 export type SettingsApp = {
-  /** Stored values (non-defaults only) plus values written but not yet saved, by schema key. */
+  /** Stored values (non-defaults only) plus pending non-archive preferences, by schema key. */
   values(): Record<string, unknown>
   /**
-   * Changes one setting as the user (who: you); the value is readable through `values()` at once, and the
-   * promise says whether it reached the settings file (a failure is also logged).
+   * Changes one setting as the user (who: you). The promise says whether it reached the settings file
+   * and a failure is also logged.
    */
   set(key: string, value: SettingValue): Promise<SaveResult>
   bindings(): Record<string, string>
@@ -138,7 +138,8 @@ export async function startSettings(wiring: Wiring): Promise<{ settings: Setting
     flushForRestart: async () => !store.problem() && await store.flushWithin(5000),
     values: () => ({ ...store.view().settings, ...Object.fromEntries(pending) }),
     set(key, value) {
-      pending.set(key, value)
+      // A pending archive choice must not rebind the picture index before it is saved.
+      if (key !== 'library.archiveRoot') pending.set(key, value)
       return store.set(key, value).then(
         (r): SaveResult => {
           if (pending.get(key) === value) pending.delete(key)
