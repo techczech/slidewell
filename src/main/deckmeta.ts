@@ -137,6 +137,28 @@ interface PMeta {
   last_modified_by?: string
   category?: string
 }
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === 'object' && !Array.isArray(value)
+}
+
+function readDeckMetadata(path: string): PMeta | undefined {
+  try {
+    const saved: unknown = JSON.parse(readFileSync(path, 'utf8'))
+    if (!isRecord(saved) || !isRecord(saved.metadata)) return undefined
+    return Object.fromEntries(Object.entries(saved.metadata).filter(([, value]) => typeof value === 'string'))
+  } catch {
+    return undefined
+  }
+}
+
+function isDeckMetaIndex(value: unknown): value is DeckMetaIndex {
+  return isRecord(value) && Object.values(value).every((row) => isRecord(row) &&
+    ['title', 'filename', 'sourcePath', 'author', 'category'].every((key) => typeof row[key] === 'string') &&
+    ['date', 'created', 'modified'].every((key) => row[key] === null || typeof row[key] === 'string') &&
+    (row.dateSource === 'created' || row.dateSource === 'modified' || row.dateSource === 'none') &&
+    (row.ownership === 'mine' || row.ownership === 'others' || row.ownership === 'unknown'))
+}
+
 const CACHE_VERSION = 4 // bumped: ownership recomputed from configurable owner names (cache keyed by them)
 const CACHE_FILENAME = 'deck-meta-cache.json'
 
@@ -164,12 +186,7 @@ function scanDeckMeta(archiveRoot: string): { index: DeckMetaIndex; newestMtimeM
     }
     if (!st.isFile()) continue
     if (st.mtimeMs > newestMtimeMs) newestMtimeMs = st.mtimeMs
-    let meta: PMeta | undefined
-    try {
-      meta = (JSON.parse(readFileSync(pj, 'utf8')) as { metadata?: PMeta }).metadata
-    } catch {
-      meta = undefined
-    }
+    const meta = readDeckMetadata(pj)
     const created = meta?.created_date?.trim() || ''
     const modified = meta?.modified_date?.trim() || ''
     let date: string | null = null
@@ -238,18 +255,12 @@ export function loadDeckMeta(archiveRoot: string, cacheDir: string): DeckMetaInd
   if (memo && memo.archiveRoot === archiveRoot) return memo.index
   const cachePath = join(cacheDir, CACHE_FILENAME)
   try {
-    const cached = JSON.parse(readFileSync(cachePath, 'utf8')) as {
-      version: number
-      newestMtimeMs: number
-      archiveRoot: string
-      owners?: string
-      index: DeckMetaIndex
-    }
-    if (cached.version === CACHE_VERSION && cached.archiveRoot === archiveRoot && cached.owners === ownerKey) {
-      if (currentNewestMtime(archiveRoot) <= cached.newestMtimeMs) {
-        memo = { archiveRoot, index: cached.index }
-        return cached.index
-      }
+    const cached: unknown = JSON.parse(readFileSync(cachePath, 'utf8'))
+    if (isRecord(cached) && cached.version === CACHE_VERSION && cached.archiveRoot === archiveRoot &&
+        cached.owners === ownerKey && typeof cached.newestMtimeMs === 'number' && Number.isFinite(cached.newestMtimeMs) &&
+        isDeckMetaIndex(cached.index) && currentNewestMtime(archiveRoot) <= cached.newestMtimeMs) {
+      memo = { archiveRoot, index: cached.index }
+      return cached.index
     }
   } catch {
     /* no/stale cache → rescan */
