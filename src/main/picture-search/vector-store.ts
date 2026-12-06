@@ -210,7 +210,7 @@ export class VectorStore {
       this.db.exec('COMMIT')
       return r
     } catch (e) {
-      this.db.exec('ROLLBACK')
+      if (this.db.isTransaction) this.db.exec('ROLLBACK')
       throw e
     }
   }

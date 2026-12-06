@@ -808,10 +808,11 @@ app.whenReady().then(async () => {
         message: `“${basename(picked)}” doesn’t look like a built archive — no “registry” folder inside.`,
         detail: 'Point this at your ppt-archive engine (the folder that contains registry/, extracted/, media-store/). Search and import need it.'
       })
-      if (res.response !== 1) return readConfig().archiveRoot ?? null
+      if (res.response !== 1) return null
     }
-    writeConfig({ archiveRoot: picked })
-    pictureSearch?.pokeArchive() // index the newly chosen archive's renders
+    const saved = await writeConfig({ archiveRoot: picked })
+    if (!saved.ok) return null
+    pictureSearch?.refreshArchiveChoice()
     return picked
   })
   appHandle('shell:open-path', (_e, p: string) => shell.openPath(p).then((err) => err === ''))
