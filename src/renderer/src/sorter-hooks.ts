@@ -47,6 +47,7 @@ export function useConfirmedSortSend() {
       setMessage(summary.message)
     } catch {
       // The service may have received the batch. Main issues a new token on the next Sort now.
+      console.warn('[sorter-cloud] Confirmed send reply unavailable.')
       setMessage('Could not confirm whether the screenshots were sent. To try again, press Sort now and review the new batch.')
     } finally {
       inFlight.current = false
