@@ -143,8 +143,17 @@ export async function checkRulesReads(page, url, check) {
     actions: JSON.stringify(window.__fake.calls)
   }))
   const releaseRead = () => page.evaluate(() => window.__fake.rulesRead.held.shift().resolve())
+  const holdWrite = async (mode, choice) => {
+    await page.evaluate((nextMode) => {
+      Object.assign(window.__fake.rulesWrite, { mode: nextMode, hold: true })
+    }, mode)
+    await choice.click()
+    await page.waitForFunction(() => window.__fake.rulesWrite.release !== null)
+  }
+  const releaseWrite = () => page.evaluate(() => window.__fake.rulesWrite.release())
   const refreshStatus = 'Refreshing the sorter rules…'
   const saveRefusal = 'The rule was not saved.'
+  const savedBanner = section.getByText(/^Rule saved\./)
 
   // Start the recovery checks from a settled table even when the ordering probe fails.
   await reload('normal')
@@ -177,14 +186,15 @@ export async function checkRulesReads(page, url, check) {
     JSON.stringify(recovered) === JSON.stringify(expectedRecovery), JSON.stringify(recovered))
 
   for (const outcome of ['refuse', 'normal']) {
-    await reload('hold')
+    await reload('refuse')
     const refused = outcome === 'refuse'
-    await setBrightloom(refused ? { kept: 63, thrownAway: 21, undecided: 398 } : { kept: 66, thrownAway: 22, undecided: 397 })
-    await page.evaluate((mode) => { window.__fake.rulesWrite.mode = mode }, outcome)
     const beforeWrite = await callLog()
-    await throwAway.click()
+    await holdWrite(outcome, throwAway)
+    await reload('hold')
+    await setBrightloom(refused ? { kept: 63, thrownAway: 21, undecided: 398 } : { kept: 66, thrownAway: 22, undecided: 397 })
+    await releaseWrite()
     if (refused) await section.getByText('Generated rule save refused.', { exact: true }).waitFor()
-    else await section.getByText(/^Rule saved\./).waitFor()
+    else await savedBanner.waitFor()
     const reply = await rulesState()
     const writeCalls = await callLog()
     const expectedReply = refused
@@ -193,13 +203,72 @@ export async function checkRulesReads(page, url, check) {
     const label = refused ? 'structured refusal' : 'successful save'
     check('rules write: ' + label + ' uses the returned table without another read',
       writeCalls.writes === beforeWrite.writes + 1 &&
-      writeCalls.reads === beforeWrite.reads &&
-      JSON.stringify(reply) === JSON.stringify(expectedReply), JSON.stringify(reply))
+      writeCalls.reads === beforeWrite.reads + 1 &&
+      JSON.stringify(reply) === JSON.stringify(expectedReply) &&
+      (await savedBanner.isVisible()) === !refused, JSON.stringify(reply))
     await releaseRead()
     await settle()
     const afterLateRead = await rulesState()
-    check('rules write: late read cannot replace the ' + label + ' table', JSON.stringify(afterLateRead) === JSON.stringify(expectedReply), JSON.stringify(afterLateRead))
+    check('rules write: read started during the save cannot replace the ' + label + ' table',
+      JSON.stringify(afterLateRead) === JSON.stringify(expectedReply) &&
+      (await savedBanner.isVisible()) === !refused, JSON.stringify(afterLateRead))
   }
+
+  await savedBanner.waitFor()
+  const beforeHeldSave = await rulesState()
+  await holdWrite('throw', keep)
+  check('rules save: a pending save hides the previous success banner', !(await savedBanner.isVisible()))
+
+  await setBrightloom({ kept: 69, thrownAway: 23, undecided: 396 })
+  await reload('hold')
+  await releaseWrite()
+  await saveError.waitFor()
+  const pendingRead = await rulesState()
+  const expectedPendingRead = { ...beforeHeldSave, readStatus: [refreshStatus], saveError: saveRefusal }
+  check('rules save throw: refresh started during save still shows progress',
+    JSON.stringify(pendingRead) === JSON.stringify(expectedPendingRead), JSON.stringify(pendingRead))
+  await releaseRead()
+  await settle()
+  const newerRead = await rulesState()
+  const expectedNewerRead = { ...expectedPendingRead, counts: ['69 75%', '23', '396'], readStatus: [] }
+  check('rules save throw: refresh started during save updates the table',
+    JSON.stringify(newerRead) === JSON.stringify(expectedNewerRead) &&
+    !(await savedBanner.isVisible()), JSON.stringify(newerRead))
+
+  await reload('normal')
+  await reload('refuse')
+  const beforeThrownRetry = await rulesState()
+  await page.evaluate(() => { window.__fake.rulesRead.mode = 'hold' })
+  await retry.click()
+  await page.waitForFunction(() => window.__fake.rulesRead.held.length === 1)
+  check('rules save throw during Retry: Retry is disabled while its read is pending', await retry.isDisabled())
+  await holdWrite('throw', keep)
+  await releaseWrite()
+  await saveError.waitFor()
+  const interruptedRetry = await rulesState()
+  const expectedInterruptedRetry = { ...beforeThrownRetry, saveError: saveRefusal }
+  check('rules save throw during Retry: Retry is enabled and the read warning stays',
+    await retry.isVisible() && await retry.isEnabled() &&
+    JSON.stringify(interruptedRetry) === JSON.stringify(expectedInterruptedRetry), JSON.stringify(interruptedRetry))
+  await releaseRead()
+  await settle()
+  check('rules save throw during Retry: the retired reply leaves the warning and Retry available',
+    await retry.isVisible() && await retry.isEnabled() &&
+    JSON.stringify(await rulesState()) === JSON.stringify(expectedInterruptedRetry))
+
+  await setBrightloom({ kept: 72, thrownAway: 24, undecided: 395 })
+  await page.evaluate(() => { window.__fake.rulesRead.mode = 'normal' })
+  const beforeSecondRetry = await callLog()
+  await retry.click()
+  await retry.waitFor({ state: 'hidden' })
+  const afterSecondRetry = await callLog()
+  const retried = await rulesState()
+  const expectedRetried = { ...expectedInterruptedRetry, counts: ['72 75%', '24', '395'], readStatus: [] }
+  check('rules save throw during Retry: another Retry sends one read and preserves the save warning',
+    afterSecondRetry.reads === beforeSecondRetry.reads + 1 &&
+    afterSecondRetry.actions === beforeSecondRetry.actions &&
+    JSON.stringify(retried) === JSON.stringify(expectedRetried) &&
+    !(await savedBanner.isVisible()), JSON.stringify(retried))
 
   await page.evaluate((report) => {
     const { rulesRead, sorter, push } = window.__fake
