@@ -7,6 +7,7 @@
 //
 // Run: node e2e/auto-sorting-ui.mjs      Screenshots: only when SLIDEWELL_AUTOSORT_SCREENS names a folder
 import { finish, recordFailure } from './support/result.mjs'
+import { checkSortNowOutcomes } from './support/sort-now-outcomes.mjs'
 import { createServer } from 'vite'
 import react from '@vitejs/plugin-react'
 import { chromium } from 'playwright'
@@ -582,6 +583,8 @@ try {
   await fake(() => { window.__fake.cloud.lastRun = window.__fake.lastRunKeep; window.__fake.push() })
   await fake(() => { Object.assign(window.__fake.sorter, { rulesChangedSinceTest: false, canRunUnattended: true }); window.__fake.push() })
   await page.waitForFunction(() => !document.querySelector('.as-rules-changed'))
+
+  await checkSortNowOutcomes(page, check)
 
   // --- the round of ten (ticket 24); the page has 12 unsure screenshots (?reviewUnsure=6) ---
   const roundAnswers = () => page.locator('.tr-list li').evaluateAll((l) => l.map((e) => e.dataset.answer))
