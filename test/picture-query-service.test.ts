@@ -4,6 +4,8 @@ import { mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync
 import { connect } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { DatabaseSync } from 'node:sqlite'
+import { setImmediate } from 'node:timers/promises'
 
 // The model counts as downloaded and verified; nothing else about the model store is faked.
 vi.mock('../src/main/picture-search/model-store', async (orig) => ({ ...(await orig<object>()), modelState: () => 'ready' }))
@@ -11,7 +13,7 @@ vi.mock('electron', () => ({ ipcMain: { handle: () => undefined } }))
 
 const { PictureSearchService } = await import('../src/main/picture-search/service')
 const { startPictureQueryServer } = await import('../src/main/picture-search/query-socket')
-const { VectorStore, STORE_FILE, wellImageId } = await import('../src/main/picture-search/vector-store')
+const { VectorStore, STORE_FILE, slideId, wellImageId } = await import('../src/main/picture-search/vector-store')
 const { normalise } = await import('../src/main/picture-search/engine')
 
 const v = (...xs: number[]): Float32Array => normalise(Float32Array.from(xs))
@@ -51,7 +53,7 @@ beforeEach(() => {
 })
 afterEach(() => rmSync(base, { recursive: true, force: true }))
 
-function service() {
+function service(overrides: Partial<ConstructorParameters<typeof PictureSearchService>[0]> = {}) {
   return new PictureSearchService({
     modelsRoot: join(base, 'models'),
     wellRoot: () => wellRoot,
@@ -61,7 +63,8 @@ function service() {
     saveSettings: () => undefined,
     fetch: (() => Promise.reject(new Error('no network in tests'))) as never,
     makeEmbedder: () => ({ embedText: async () => v(1, 0, 0, 0), embedImage: async () => v(0, 1, 0, 0) }),
-    broadcast: () => undefined
+    broadcast: () => undefined,
+    ...overrides
   })
 }
 
@@ -120,4 +123,59 @@ describe('picture query endpoint over the real service: no store writes on accou
     expect(readdirSync(wellRoot)).toEqual([])
     svc.dispose()
   })
+})
+
+it('reports a refused picker refresh, discards the old query, and binds the saved archive on Resume', async () => {
+  const oldRoot = join(base, 'previous-archive')
+  const newRoot = join(base, 'saved-archive')
+  mkdirSync(oldRoot)
+  mkdirSync(newRoot)
+  let configuredRoot = oldRoot
+  const file = join(wellRoot, STORE_FILE)
+  const seed = new VectorStore(file)
+  const oldSlide = slideId('previous', 1)
+  seed.useArchiveRoot(oldRoot)
+  seed.put({ id: oldSlide, kind: 'slide', path: join(oldRoot, 'slide.webp'), size: 1, mtimeMs: 1, root: oldRoot }, v(1, 0))
+  seed.close()
+
+  const db = new DatabaseSync(file)
+  const root = () => db.prepare("SELECT value FROM meta WHERE key = 'slide_archive_root'").get()?.value
+  const broadcast = vi.fn()
+  let finishQuery!: (vec: Float32Array) => void
+  const embedText = vi.fn(async () => v(1, 0))
+    .mockImplementationOnce(() => new Promise((resolve) => { finishQuery = resolve }))
+  const svc = service({
+    archiveRoot: () => configuredRoot,
+    settings: () => ({ includeWell: false }),
+    broadcast,
+    makeEmbedder: () => ({ embedText, embedImage: async () => { throw new Error('no image embedding expected') } })
+  })
+  try {
+    expect(svc.prepareForQueries()).toEqual({ ok: true })
+    const pendingQuery = svc.pictureQuery({ text: 'previous' })
+    expect(embedText).toHaveBeenCalledOnce()
+    db.exec(`CREATE TRIGGER refuse_picker_root BEFORE UPDATE ON meta WHEN NEW.key = 'slide_archive_root'
+      BEGIN SELECT RAISE(ROLLBACK, 'generated picker bind refusal'); END`)
+    configuredRoot = newRoot
+    svc.refreshArchiveChoice()
+    expect(root()).toBe(oldRoot)
+    expect(broadcast).toHaveBeenLastCalledWith(expect.objectContaining({
+      index: expect.objectContaining({ phase: 'error', error: 'generated picker bind refusal' })
+    }))
+    const rejected = expect(pendingQuery).rejects.toThrow('The archive folder changed')
+    finishQuery(v(1, 0))
+    await rejected
+    await expect(svc.pictureQuery({ text: 'previous' })).rejects.toThrow('generated picker bind refusal')
+    expect(embedText).toHaveBeenCalledOnce()
+
+    db.exec('DROP TRIGGER refuse_picker_root')
+    svc.resume()
+    await vi.waitFor(() => expect(svc.status().index.phase).toBe('done'))
+    await setImmediate() // the indexer's completion handlers release the pass
+    expect(root()).toBe(newRoot)
+    await expect(svc.pictureQuery({ text: 'previous' })).resolves.toEqual([])
+  } finally {
+    svc.dispose()
+    db.close()
+  }
 })
