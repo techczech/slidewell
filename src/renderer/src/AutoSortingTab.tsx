@@ -76,7 +76,7 @@ export function AutoSortingTab({ onReview, onSettings, triageUndecided }: { onRe
   const [cl, setCl] = useCloudStatus()
   const [result, setResult] = useState<string | null>(null)
   const [preview, setPreview] = useState<CloudPreview | null>(null)
-  const [preparing, setPreparing] = useState(false)
+  const [sortPending, setSortPending] = useState(false)
   const [showAccuracy, setShowAccuracy] = useState(false)
   const [nightlyError, setNightlyError] = useState<string | null>(null)
   const [chosenRun, setChosenRun] = useState<string | null>(null) // null = the latest sort
@@ -91,20 +91,25 @@ export function AutoSortingTab({ onReview, onSettings, triageUndecided }: { onRe
   // one button: with a service on, main sorts on this Mac and prepares the batch (shown in the confirm box); with none, only the local sort
   const sortNow = useCallback(async () => {
     setResult(null)
-    if (cl?.settings.enabled) {
-      setPreparing(true)
-      try {
+    setPreview(null)
+    setSortPending(true)
+    try {
+      if (cl?.settings.enabled) {
         const p = await window.sw.cloud.prepare() // sorts on this Mac first (also while a rule is newer than the test), then prepares the batch
         if (p.blocked) setResult([p.local.message, p.message].filter(Boolean).join(' '))
         else setPreview(p)
-      } finally {
-        setPreparing(false)
+        return
       }
-      return
+      const r = await window.sw.sorter.sort()
+      const away = r.notOnMacSkipped ? ` ${n(r.notOnMacSkipped)} not on this Mac, skipped.` : ''
+      setResult(r.ok && r.counts ? `Sorted ${n(r.sorted ?? 0)}${r.periodPhrase ?? ''}: ${n(r.counts.keep)} keep, ${n(r.counts.throwaway)} throwaway, ${n(r.counts.doubtful)} need a look.${away}` : (r.error ?? null))
+    } catch {
+      setResult(cl?.settings.enabled
+        ? 'Could not prepare screenshots for the service. Press Sort now to try again.'
+        : 'Sorting on this Mac could not finish. Press Sort now to try again.')
+    } finally {
+      setSortPending(false)
     }
-    const r = await window.sw.sorter.sort()
-    const away = r.notOnMacSkipped ? ` ${n(r.notOnMacSkipped)} not on this Mac, skipped.` : ''
-    setResult(r.ok && r.counts ? `Sorted ${n(r.sorted ?? 0)}${r.periodPhrase ?? ''}: ${n(r.counts.keep)} keep, ${n(r.counts.throwaway)} throwaway, ${n(r.counts.doubtful)} need a look.${away}` : (r.error ?? null))
   }, [cl?.settings.enabled])
   const send = useCallback(async () => {
     if (!preview?.token) return
@@ -128,7 +133,7 @@ export function AutoSortingTab({ onReview, onSettings, triageUndecided }: { onRe
   const { name } = cl
   const rep = st.report
   const running = sorterRunning(st)
-  const busy = running || cl.phase !== 'idle' || preparing
+  const busy = running || cl.phase !== 'idle' || sortPending
   const periodLabel = lower(st.periods.find((p) => p.id === st.period)?.label ?? '')
   const kept = st.learnable?.kept ?? rep?.trainedOn.keep ?? 0
   const binned = st.learnable?.binned ?? rep?.trainedOn.throwaway ?? 0
@@ -225,7 +230,7 @@ export function AutoSortingTab({ onReview, onSettings, triageUndecided }: { onRe
       </p>
       <p className="as-muted">Only screenshots with a date in the file name fall in a period; the others are sorted under Everything. The nightly sort takes everything.</p>
       {st.error && <p className="pic-error">The sorter stopped: {st.error}</p>}
-      {result && <div className="pic-note sorter-cloud-result">{result}</div>}
+      {result && <div className="pic-note sorter-cloud-result" role="status">{result}</div>}
     </div>
   )
 
