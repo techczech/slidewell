@@ -75,7 +75,8 @@ function directoryIdentity(path: string): string | null {
  * destAbs, so a long file name stays within the name limit), every byte written, the folder re-checked (anything
  * may have changed during the download), and the file published by exclusive link. If a regular
  * file arrived while fetching, that local file stands. On a filesystem without hard links,
- * retain rename after a final check of the vacant destination. The stage is removed in either case.
+ * retain rename after a final check of the vacant destination. Cleanup of any remaining stage is best-effort
+ * and is attempted only if the staging directory still has the same identity.
  */
 export async function fetchFromR2(cfg: R2Settings, creds: R2Creds, key: string, destAbs: string, roots: string[]): Promise<boolean> {
   const dest = plainWritePath(destAbs)
@@ -99,7 +100,7 @@ export async function fetchFromR2(cfg: R2Settings, creds: R2Creds, key: string, 
     // not a media extension, so a leftover is never uploaded by syncDirToR2
     const name = join(dir, `.sw-${randomBytes(8).toString('hex')}.part`)
     const fd = openSync(name, 'wx')
-    tmp = name // ours from here on: removed on any failure (never a file this call did not create)
+    tmp = name // this call owns the stage, but cleanup still checks the directory's identity
     try {
       writeAll(fd, bytes)
     } finally {
