@@ -1,5 +1,5 @@
 import { dialog, shell } from 'electron'
-import { existsSync, readdirSync } from 'fs'
+import { existsSync } from 'fs'
 import { homedir } from 'os'
 import { basename, join } from 'path'
 import { convertPptxToOutline } from './convert'
@@ -126,21 +126,21 @@ export function install(deps: Dependencies): void {
       return { ok: false, error: 'archive unavailable' }
     }
     if (!opts?.pptxPath || !opts?.outDir) return { ok: false, error: 'pick a PowerPoint and a destination first' }
-    try {
-      if (existsSync(opts.outDir) && readdirSync(opts.outDir).length > 0) {
-        const res = await dialog.showMessageBox({
-          type: 'warning',
-          buttons: ['Cancel', 'Write here anyway'],
-          defaultId: 0,
-          cancelId: 0,
-          message: `“${basename(opts.outDir)}” already exists and isn't empty. Write the converted Outline into it anyway?`
-        })
-        if (res.response !== 1) return { ok: false, cancelled: true }
-      }
-    } catch {
-      /* stat race → proceed */
+    // Asked after extraction, so the warning can name the exact files the conversion would replace.
+    const confirmReplace = async (files: string[], backupDir: string): Promise<boolean> => {
+      const folder = basename(opts.outDir)
+      const shown = files.length > 12 ? [...files.slice(0, 12), `…and ${files.length - 12} more`] : files
+      const res = await dialog.showMessageBox({
+        type: 'warning',
+        buttons: ['Cancel', 'Replace and keep copies'],
+        defaultId: 0,
+        cancelId: 0,
+        message: `Converting into “${folder}” will replace ${files.length === 1 ? 'this file' : `these ${files.length} files`}:`,
+        detail: `${shown.join('\n')}\n\nA copy of ${files.length === 1 ? 'it' : 'each'} will be kept first in:\n${folder}/${basename(backupDir)}`
+      })
+      return res.response === 1
     }
-    const r = await convertPptxToOutline({ archiveRoot: archiveRoot(), python: python(), pptxPath: opts.pptxPath, outDir: opts.outDir, ocr: Boolean(opts?.ocr) }, sendConvertLine)
+    const r = await convertPptxToOutline({ archiveRoot: archiveRoot(), python: python(), pptxPath: opts.pptxPath, outDir: opts.outDir, ocr: Boolean(opts?.ocr), confirmReplace }, sendConvertLine)
     if (r.ok && r.outDir) {
       const outlineFile = join(r.outDir, `${slugify(basename(r.outDir)) || 'converted'}-outline.md`)
       shell.showItemInFolder(existsSync(outlineFile) ? outlineFile : r.outDir)

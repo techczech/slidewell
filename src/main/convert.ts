@@ -8,7 +8,7 @@
  */
 import { execFile } from 'node:child_process'
 import { mkdtempSync, mkdirSync, readdirSync, existsSync, readFileSync, writeFileSync, copyFileSync, rmSync } from 'node:fs'
-import { join, basename } from 'node:path'
+import { join, basename, dirname } from 'node:path'
 import { tmpdir } from 'node:os'
 import { runPythonStep } from './ingest'
 import { sqlite3Binary } from './archive'
@@ -20,6 +20,12 @@ export interface ConvertOpts {
   pptxPath: string
   outDir: string
   ocr: boolean
+  /**
+   * Asked once, after extraction, when the conversion would replace files already in `outDir`.
+   * `files` are paths relative to `outDir`; `backupDir` is where copies of them will be kept.
+   * Resolve false to stop with nothing written. Without it, copies are still kept.
+   */
+  confirmReplace?: (files: string[], backupDir: string) => Promise<boolean>
 }
 
 export interface ConvertResult {
@@ -69,6 +75,13 @@ function readOcrText(mediaDbPath: string): Promise<Record<string, string>> {
 
 function today(): string {
   return new Date().toISOString().slice(0, 10)
+}
+
+/** Local time as YYYY-MM-DD-HHMMSS, for the backup folder name. */
+function stamp(): string {
+  const d = new Date()
+  const p = (n: number): string => String(n).padStart(2, '0')
+  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}-${p(d.getHours())}${p(d.getMinutes())}${p(d.getSeconds())}`
 }
 
 export async function convertPptxToOutline(opts: ConvertOpts, onLine: (s: string) => void): Promise<ConvertResult> {
@@ -130,28 +143,45 @@ export async function convertPptxToOutline(opts: ConvertOpts, onLine: (s: string
       }
     }
 
-    // 4. Emit the Outline + abstract + assets into the user-chosen folder.
+    // 4. Emit the Outline + abstract + assets into the user-chosen folder. Never destroy what is
+    //    already there: name every file this would replace, and keep a copy of each first.
     const { markdown, assets } = presentationJsonToOutline(doc, { ocrBySrc })
     const slug = slugify(basename(opts.outDir)) || 'converted'
-    mkdirSync(join(opts.outDir, 'assets'), { recursive: true })
     const titleMatch = /\ntitle: "(.*)"/.exec(markdown)
     const title = titleMatch ? titleMatch[1] : slug
-    writeFileSync(join(opts.outDir, `${slug}-outline.md`), markdown, 'utf8')
-    writeFileSync(join(opts.outDir, `${slug}-abstract.md`), buildAbstract({ title, sourcePptx: basename(opts.pptxPath), date: today() }), 'utf8')
-
-    let copied = 0
+    const outlineRel = `${slug}-outline.md`
+    const abstractRel = `${slug}-abstract.md`
+    const assetRels = new Map<string, string>() // rel path in outDir → source in presDir
     for (const src of assets) {
       const from = join(presDir, src)
-      const to = join(opts.outDir, 'assets', basename(src))
+      if (existsSync(from)) assetRels.set(join('assets', basename(src)), from)
+      else onLine(`⚠ media missing, reference kept: ${src}`)
+    }
+    const clashing = [outlineRel, abstractRel, ...assetRels.keys()].filter((rel) => existsSync(join(opts.outDir, rel)))
+    if (clashing.length > 0) {
+      const backupDir = join(opts.outDir, `before-convert-${stamp()}`)
+      if (opts.confirmReplace && !(await opts.confirmReplace(clashing, backupDir))) {
+        onLine(`Cancelled — nothing in ${basename(opts.outDir)} was changed.`)
+        return { ok: false, cancelled: true }
+      }
+      for (const rel of clashing) {
+        mkdirSync(dirname(join(backupDir, rel)), { recursive: true })
+        copyFileSync(join(opts.outDir, rel), join(backupDir, rel)) // a failure throws → nothing is overwritten
+      }
+      onLine(`Kept copies of ${clashing.length} file(s) it replaces in ${basename(backupDir)}`)
+    }
+
+    mkdirSync(join(opts.outDir, 'assets'), { recursive: true })
+    writeFileSync(join(opts.outDir, outlineRel), markdown, 'utf8')
+    writeFileSync(join(opts.outDir, abstractRel), buildAbstract({ title, sourcePptx: basename(opts.pptxPath), date: today() }), 'utf8')
+
+    let copied = 0
+    for (const [rel, from] of assetRels) {
       try {
-        if (existsSync(from)) {
-          copyFileSync(from, to)
-          copied++
-        } else {
-          onLine(`⚠ media missing, reference kept: ${src}`)
-        }
+        copyFileSync(from, join(opts.outDir, rel))
+        copied++
       } catch (e) {
-        onLine(`⚠ could not copy ${src}: ${(e as Error).message}`)
+        onLine(`⚠ could not copy ${rel}: ${(e as Error).message}`)
       }
     }
     onLine(`✓ done — wrote ${slug}-outline.md + ${copied} asset(s)`)
