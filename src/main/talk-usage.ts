@@ -111,13 +111,15 @@ CREATE INDEX IF NOT EXISTS talk_image_use_talk ON talk_image_use (talk_rel_path)
 CREATE TABLE IF NOT EXISTS talk_usage_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);`
 
 const SKIP_DIRS = new Set(['_assets', 'cache', 'node_modules', '_SLIDE-VERSIONS'])
+// `before-convert-*` holds copies a PowerPoint convert kept of files it replaced (src/main/convert.ts).
+const skipDir = (name: string): boolean => SKIP_DIRS.has(name) || name.startsWith('before-convert-')
 const isOutlineName = (n: string): boolean => /-outline\.md$/i.test(n)
 
 /** Is this vault-relative path one a scan would treat as a talk outline? */
 export function isTalkOutlinePath(rel: string): boolean {
   if (!rel || !isOutlineName(rel)) return false
   const parts = rel.split(/[\\/]/)
-  return parts.every((p) => p !== '' && p !== '..' && !p.startsWith('.') && !(SKIP_DIRS.has(p) && p !== parts[parts.length - 1]))
+  return parts.every((p) => p !== '' && p !== '..' && !p.startsWith('.') && !(skipDir(p) && p !== parts[parts.length - 1]))
 }
 
 /**
@@ -132,7 +134,7 @@ export function isVaultChangeRelevant(rel: string, event?: string): boolean {
   if (rel === '_assets') return event === undefined || event === 'rename'
   if (/^_assets[\\/]img-[^\\/]+$/.test(rel)) return event === undefined || event === 'rename'
   const parts = rel.split(/[\\/]/)
-  if (parts.some((p) => p.startsWith('.') || SKIP_DIRS.has(p))) return false
+  if (parts.some((p) => p.startsWith('.') || skipDir(p))) return false
   return !/\.[A-Za-z0-9]{1,6}$/.test(parts[parts.length - 1]) // no extension: probably a folder
 }
 
@@ -151,7 +153,7 @@ export function findTalkFiles(vaultRoot: string, rememberDirectory?: (path: stri
     for (const e of entries) {
       if (e.name.startsWith('.')) continue
       const r = rel ? join(rel, e.name) : e.name
-      if (e.isDirectory()) { if (!SKIP_DIRS.has(e.name)) walk(r, depth + 1) }
+      if (e.isDirectory()) { if (!skipDir(e.name)) walk(r, depth + 1) }
       else if (e.isFile() && isOutlineName(e.name)) out.push(r)
     }
   }

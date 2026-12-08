@@ -2,7 +2,7 @@ import { dialog, shell } from 'electron'
 import { existsSync } from 'fs'
 import { homedir } from 'os'
 import { basename, join } from 'path'
-import { convertPptxToOutline } from './convert'
+import { convertPptxToOutline, backupName } from './convert'
 import { invalidateDeckMeta, setOwnerNames } from './deckmeta'
 import { cancelIngest, runIngest } from './ingest'
 import { slugify } from './outline'
@@ -129,7 +129,8 @@ export function install(deps: Dependencies): void {
     // Asked after extraction, so the warning can name the exact files the conversion would replace.
     const confirmReplace = async (files: string[], backupDir: string): Promise<boolean> => {
       const folder = basename(opts.outDir)
-      const shown = files.length > 12 ? [...files.slice(0, 12), `…and ${files.length - 12} more`] : files
+      const named = files.map((f) => (backupName(f) === f ? f : `${f}  (copy kept as ${basename(backupName(f))})`))
+      const shown = named.length > 12 ? [...named.slice(0, 12), `…and ${named.length - 12} more`] : named
       const res = await dialog.showMessageBox({
         type: 'warning',
         buttons: ['Cancel', 'Replace and keep copies'],
@@ -141,6 +142,7 @@ export function install(deps: Dependencies): void {
       return res.response === 1
     }
     const r = await convertPptxToOutline({ archiveRoot: archiveRoot(), python: python(), pptxPath: opts.pptxPath, outDir: opts.outDir, ocr: Boolean(opts?.ocr), confirmReplace }, sendConvertLine)
+    if (!r.ok && r.error && !r.cancelled) sendConvertLine(`✕ ${r.error}`)
     if (r.ok && r.outDir) {
       const outlineFile = join(r.outDir, `${slugify(basename(r.outDir)) || 'converted'}-outline.md`)
       shell.showItemInFolder(existsSync(outlineFile) ? outlineFile : r.outDir)

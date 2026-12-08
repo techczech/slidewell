@@ -7,8 +7,8 @@
  * or the archive registry — this is a distinct verb from `ingest` (which catalogues into Core A).
  */
 import { execFile } from 'node:child_process'
-import { mkdtempSync, mkdirSync, readdirSync, existsSync, readFileSync, writeFileSync, copyFileSync, rmSync } from 'node:fs'
-import { join, basename, dirname } from 'node:path'
+import { mkdtempSync, mkdirSync, readdirSync, existsSync, readFileSync, writeFileSync, copyFileSync, rmSync, constants } from 'node:fs'
+import { join, basename, dirname, resolve } from 'node:path'
 import { tmpdir } from 'node:os'
 import { runPythonStep } from './ingest'
 import { sqlite3Binary } from './archive'
@@ -22,7 +22,8 @@ export interface ConvertOpts {
   ocr: boolean
   /**
    * Asked once, after extraction, when the conversion would replace files already in `outDir`.
-   * `files` are paths relative to `outDir`; `backupDir` is where copies of them will be kept.
+   * `files` are paths relative to `outDir`; `backupDir` is where copies of them will be kept
+   * (an outline or abstract copy is stored there as `<name>.before-convert.md`, see backupName).
    * Resolve false to stop with nothing written. Without it, copies are still kept.
    */
   confirmReplace?: (files: string[], backupDir: string) => Promise<boolean>
@@ -84,7 +85,51 @@ function stamp(): string {
   return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}-${p(d.getHours())}${p(d.getMinutes())}${p(d.getSeconds())}`
 }
 
+/** A free `before-convert-<stamp>[-N]` name in outDir (the folder is created only when copying). */
+function freeBackupName(outDir: string, base: string): string {
+  for (let n = 1; ; n++) {
+    const name = n === 1 ? base : `${base}-${n}`
+    if (!existsSync(join(outDir, name))) return name
+  }
+}
+
+/** Create the backup folder exclusively, taking the next `-N` suffix if another run got there first. */
+function reserveBackupDir(outDir: string, base: string): string {
+  for (let n = 1; ; n++) {
+    const dir = join(outDir, n === 1 ? base : `${base}-${n}`)
+    try {
+      mkdirSync(dir)
+      return dir
+    } catch (e) {
+      if ((e as NodeJS.ErrnoException).code !== 'EEXIST') throw e
+    }
+  }
+}
+
+/**
+ * Where a replaced file's copy is stored inside the backup folder. Outline and abstract copies get a
+ * `.before-convert.md` ending so no talk scanner (SlideWell's or TalkWeaver's, which match
+ * `*-outline.md`) mistakes the backup folder for a second talk. Images keep their names.
+ */
+export function backupName(rel: string): string {
+  return /\.md$/i.test(rel) ? rel.replace(/\.md$/i, '.before-convert.md') : rel
+}
+
+// One conversion per destination folder at a time, so two runs never share a backup or interleave writes.
+const converting = new Set<string>()
+
 export async function convertPptxToOutline(opts: ConvertOpts, onLine: (s: string) => void): Promise<ConvertResult> {
+  const key = resolve(opts.outDir)
+  if (converting.has(key)) return { ok: false, error: `A conversion into “${basename(opts.outDir)}” is already running.` }
+  converting.add(key)
+  try {
+    return await convertInto(opts, onLine)
+  } finally {
+    converting.delete(key)
+  }
+}
+
+async function convertInto(opts: ConvertOpts, onLine: (s: string) => void): Promise<ConvertResult> {
   const tmp = mkdtempSync(join(tmpdir(), 'sw-convert-'))
   const extracted = join(tmp, 'extracted')
   try {
@@ -158,31 +203,40 @@ export async function convertPptxToOutline(opts: ConvertOpts, onLine: (s: string
       else onLine(`⚠ media missing, reference kept: ${src}`)
     }
     const clashing = [outlineRel, abstractRel, ...assetRels.keys()].filter((rel) => existsSync(join(opts.outDir, rel)))
+    let backupDir: string | null = null
     if (clashing.length > 0) {
-      const backupDir = join(opts.outDir, `before-convert-${stamp()}`)
-      if (opts.confirmReplace && !(await opts.confirmReplace(clashing, backupDir))) {
+      const base = `before-convert-${stamp()}`
+      if (opts.confirmReplace && !(await opts.confirmReplace(clashing, join(opts.outDir, freeBackupName(opts.outDir, base))))) {
         onLine(`Cancelled — nothing in ${basename(opts.outDir)} was changed.`)
         return { ok: false, cancelled: true }
       }
+      backupDir = reserveBackupDir(opts.outDir, base)
       for (const rel of clashing) {
-        mkdirSync(dirname(join(backupDir, rel)), { recursive: true })
-        copyFileSync(join(opts.outDir, rel), join(backupDir, rel)) // a failure throws → nothing is overwritten
+        const to = join(backupDir, backupName(rel))
+        mkdirSync(dirname(to), { recursive: true })
+        copyFileSync(join(opts.outDir, rel), to, constants.COPYFILE_EXCL) // a failure throws → nothing is overwritten
       }
       onLine(`Kept copies of ${clashing.length} file(s) it replaces in ${basename(backupDir)}`)
     }
 
-    mkdirSync(join(opts.outDir, 'assets'), { recursive: true })
-    writeFileSync(join(opts.outDir, outlineRel), markdown, 'utf8')
-    writeFileSync(join(opts.outDir, abstractRel), buildAbstract({ title, sourcePptx: basename(opts.pptxPath), date: today() }), 'utf8')
-
-    let copied = 0
-    for (const [rel, from] of assetRels) {
+    // From here on a failure leaves the folder part-converted: say where the copies are.
+    const failed: string[] = []
+    const write = (rel: string, act: () => void): void => {
       try {
-        copyFileSync(from, join(opts.outDir, rel))
-        copied++
+        act()
       } catch (e) {
-        onLine(`⚠ could not copy ${rel}: ${(e as Error).message}`)
+        failed.push(rel)
+        onLine(`⚠ could not write ${rel}: ${(e as Error).message}`)
       }
+    }
+    write('assets', () => mkdirSync(join(opts.outDir, 'assets'), { recursive: true }))
+    write(outlineRel, () => writeFileSync(join(opts.outDir, outlineRel), markdown, 'utf8'))
+    write(abstractRel, () => writeFileSync(join(opts.outDir, abstractRel), buildAbstract({ title, sourcePptx: basename(opts.pptxPath), date: today() }), 'utf8'))
+    let copied = 0
+    for (const [rel, from] of assetRels) write(rel, () => (copyFileSync(from, join(opts.outDir, rel)), copied++))
+    if (failed.length > 0) {
+      const where = backupDir ? ` The files it replaced are kept in ${join(basename(opts.outDir), basename(backupDir))}.` : ''
+      return { ok: false, error: `The conversion could not write ${failed.join(', ')}; the folder is only partly converted.${where}` }
     }
     onLine(`✓ done — wrote ${slug}-outline.md + ${copied} asset(s)`)
     return { ok: true, outDir: opts.outDir }
