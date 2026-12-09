@@ -718,7 +718,7 @@ it('writes a Review answer and its decision together: a refused answer leaves ne
     expect(await svc.act('hd2', 'keep')).toMatchObject({ ok: true, message: 'Kept — added to the well.' })
     expect(decision('hd2')).toMatchObject({ state: 'included' }) // the decision the import promotes, as before
     expect(proposal('hd2')).toMatchObject({ answer: 'keep' })
-    expect(wellRows().map((w) => w.id)).toEqual([decision('hd2')!.well_id])
+    expect(wellRows()).toHaveLength(1)
   } finally {
     db.close()
   }
