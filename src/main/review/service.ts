@@ -25,11 +25,12 @@ import type { ReviewActResult, ReviewAnswersSince, ReviewDownloadProgress, Revie
 import { blindRescue, BLIND_SINCE_DEFAULT, kindOf } from './rescue'
 import { CARDS_MAX, compareKeys, HASH, inSure, keysetPage, parseSure, pileKey, pileOf, planAction, summarise, teachKey, BIN_AFTER_DAYS, type PileKey, type SureRange, type PileView, type ReviewAction } from './piles'
 import { newestFirst, readReviewRows, timeOf, type ReviewRow } from './store'
-import { putTriageDecision, promoteTriageHashes, restoreReviewAnswer, setTriageOffline, writeEmptiedMarkers, type PromoteResult, type TriageDecisionRow } from '../triage'
+import { promoteTriageHashes, setTriageOffline, writeReviewAnswer, writeEmptiedMarkers, type PromoteResult, type TriageDecisionRow } from '../triage'
 import { downloadTargets, type DownloadLoopDeps, type DownloadTarget } from './download'
 import { checkedReviewWell, reviewWellToken, sameReviewWell, type ReviewWell } from './well-identity'
 import { NotOnMacCache } from './not-on-mac-cache'
 import { SorterStore } from '../sorter/store'
+import { ensureTriage } from '../triage-store'
 import { SORTER_VERSION } from '../sorter/decide'
 
 export type ReviewDeps = {
@@ -466,8 +467,14 @@ export class ReviewService {
       // the picture he was shown, as the card had it (the same chooser as card()), recorded with the answer (rescue.ts)
       const own = this.chooser()(hash, it.row.copies).state
       const picture: PictureState = own !== 'ok' ? own : shown && SHOWN.has(shown) && shown !== 'ok' ? shown : own
-      // his decision first (the well id of an earlier keep is carried, so Empty Bin can find its copy)
-      await putTriageDecision(root, hash, { state: plan.state, decidedAt: plan.decidedAt, wellId: prior?.wellId ?? null })
+      // his decision and his answer together, before the Keep's import (the well id of an earlier keep is carried, so
+      // Empty Bin can find its copy). Either both land or neither does; a refusal reaches the renderer as a failed answer.
+      await ensureTriage(root)
+      this.withSorterStore(() => undefined, root) // the review columns of sorter_proposals, as an older Well may lack them
+      const decided = { state: plan.state, decidedAt: plan.decidedAt, wellId: prior?.wellId ?? null }
+      if (writeReviewAnswer(root, hash, decided, { answer: plan.answer, answeredAt: plan.decidedAt, picture }) === 'emptied') {
+        return { ok: false, hash, message: 'That screenshot was emptied from the Bin, so your answer was not saved.' }
+      }
       let message = `Moved to Throwaway — bin in ${BIN_AFTER_DAYS} days. Your original file is not touched.`
       if (plan.promote) {
         // a failed ingest leaves his keep staged (Triage's Import retries it); the decision still stands
@@ -479,7 +486,6 @@ export class ReviewService {
           message = r.gated ? 'Kept — a large video; add it with Import in Triage.' : 'Kept — the file is not on this Mac yet; it joins the well when Triage imports it.'
         }
       }
-      this.withSorterStore((s) => s.setAnswer(hash, { answer: plan.answer, answeredAt: plan.decidedAt, picture }), root)
       const undoId = ++this.undoSeq
       if (undoWell) this.undoStack.push({ id: undoId, well: undoWell, hash, prior, priorAnswer })
       if (this.undoStack.length > UNDO_DEPTH) this.undoStack.shift()
@@ -504,10 +510,17 @@ export class ReviewService {
       if (!e) return { ok: false, message: 'Nothing to undo.' }
       // A well copy that the undone Keep created is left in place, and so is its well record: review
       // never deletes a file or a record. The decision goes back; the copy simply stays in the well.
+      let r: 'written' | 'emptied'
       try {
-        restoreReviewAnswer(e.well.path, e.hash, e.prior, e.priorAnswer)
+        r = writeReviewAnswer(e.well.path, e.hash, e.prior, e.priorAnswer)
       } catch {
         return { ok: false, hash: e.hash, message: 'Undo did not go through; press ⌘Z to try again.' }
+      }
+      if (r === 'emptied') {
+        // emptied from the Bin since: nothing of it can come back, so its entry goes and the next ⌘Z reaches the one before
+        this.undoStack = this.undoStack.filter((u) => u !== e)
+        this.deps.changed?.()
+        return { ok: false, hash: e.hash, message: 'That screenshot was emptied from the Bin, so it cannot be undone.' }
       }
       this.undoStack.pop() // only once the restore fully succeeded
       this.deps.changed?.()

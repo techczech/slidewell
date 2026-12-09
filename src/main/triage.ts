@@ -255,19 +255,21 @@ export async function putTriageDecision(wellRoot: string, hash: string, row: Tri
   }
 }
 
-/** Restore the saved decision and sorter mark from one Review action as a pair. */
-export function restoreReviewAnswer(
-  wellRoot: string,
-  hash: string,
-  decision: TriageDecisionRow | null,
-  answer: { answer: string; answeredAt: string; picture: string | null } | null
-): void {
+export type ReviewAnswerMark = { answer: string; answeredAt: string; picture: string | null }
+
+/**
+ * Write one Review decision and its sorter mark as a pair, in one transaction on this Well's triage.db: Review's act
+ * writes the new pair, its Undo puts the saved pair back. Either both halves land or neither does. A screenshot with
+ * the permanent 'emptied' marker is left exactly as it is and 'emptied' is returned; any other refusal throws.
+ */
+export function writeReviewAnswer(wellRoot: string, hash: string, decision: TriageDecisionRow | null, answer: ReviewAnswerMark | null): 'written' | 'emptied' {
   const db = new DatabaseSync(triageDb(wellRoot))
   try {
     db.exec('PRAGMA busy_timeout=5000; BEGIN IMMEDIATE')
     try {
       if (db.prepare("SELECT 1 FROM triage_decisions WHERE hash = ? AND state = 'emptied'").get(hash)) {
-        throw new Error('This screenshot was emptied from the Bin.')
+        db.exec('ROLLBACK')
+        return 'emptied'
       }
       if (decision) {
         db.prepare(WRITE_DECISION).run(hash, decision.state, decision.decidedAt, decision.wellId)
@@ -277,6 +279,7 @@ export function restoreReviewAnswer(
       db.prepare('UPDATE sorter_proposals SET answer = ?, answered_at = ?, answered_picture = ? WHERE hash = ?')
         .run(answer?.answer ?? null, answer?.answeredAt ?? null, answer?.picture ?? null, hash)
       db.exec('COMMIT')
+      return 'written'
     } catch (error) {
       db.exec('ROLLBACK')
       throw error
