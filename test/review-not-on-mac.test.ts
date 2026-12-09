@@ -244,6 +244,27 @@ describe('Not on this Mac: Download them', () => {
     }
   })
 
+  it('records a download in the Well it started in when another Well is selected meanwhile', async () => {
+    const { w, cloud } = well()
+    const other = join(w, 'other-well')
+    mkdirSync(other)
+    copyFileSync(join(w, 'triage.db'), join(other, 'triage.db')) // the same sources, paths and capture hashes
+    let selected = w
+    const { svc } = service(w, cloud, {
+      wellRoot: () => selected,
+      download: async (abs) => {
+        selected = other
+        cloud.delete(abs)
+      }
+    })
+    expect(await svc.downloadNotOnMac()).toMatchObject({ ok: true, done: AWAY.length })
+    expect(selected).toBe(other)
+    expect(flagOf(w, 'd2flag')).toBe('0')
+    expect(flagOf(w, 't1flag')).toBe('0')
+    expect(flagOf(other, 'd2flag')).toBe('1')
+    expect(flagOf(other, 't1flag')).toBe('1')
+  })
+
   it('keeps the offline flag for a newer scan of the same capture path', async () => {
     const { w, cloud } = well()
     const { svc } = service(w, cloud, {

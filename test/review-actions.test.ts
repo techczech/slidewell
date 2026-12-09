@@ -682,15 +682,43 @@ it('restores a nonempty prior decision and its complete answer mark', async () =
   }
 })
 
-it('keeps the permanent Bin marker and its answer if it lands before Undo', async () => {
+it('keeps the permanent Bin marker and its answer if it lands before Undo, and lets ⌘Z reach the step before', async () => {
+  const older = await svc.act('hd1', 'throwaway')
+  expect(older.ok).toBe(true)
   expect((await svc.act('hd2', 'throwaway')).ok).toBe(true)
   const db = new DatabaseSync(join(well, 'triage.db'))
   try {
-    db.exec("UPDATE triage_decisions SET state = 'emptied' WHERE hash = 'hd2'")
+    db.exec("UPDATE triage_decisions SET state = 'emptied' WHERE hash = 'hd2'") // not Empty Bin: another writer on this Well
     const before = proposal('hd2')
-    expect(await svc.undo()).toMatchObject({ ok: false, hash: 'hd2' })
+    expect(await svc.undo()).toEqual({ ok: false, hash: 'hd2', message: 'That screenshot was emptied from the Bin, so it cannot be undone.' })
     expect(decision('hd2')?.state).toBe('emptied')
     expect(proposal('hd2')).toEqual(before)
+    expect(await svc.undo()).toMatchObject({ ok: true, hash: 'hd1', undoId: older.undoId })
+    expect(decision('hd1')).toBeUndefined()
+    expect(proposal('hd1')).toMatchObject({ answer: null, answered_at: null })
+    expect((await svc.overview()).canUndo).toBe(false)
+  } finally {
+    db.close()
+  }
+})
+
+it('writes a Review answer and its decision together: a refused answer leaves neither, and nothing is imported', async () => {
+  const db = new DatabaseSync(join(well, 'triage.db'))
+  try {
+    db.exec(`CREATE TRIGGER refuse_review_answer BEFORE UPDATE OF answer ON sorter_proposals
+      WHEN NEW.hash = 'hd2' AND NEW.answer IS NOT NULL
+      BEGIN SELECT RAISE(ABORT, 'fixture refuses the Review answer'); END`)
+    await expect(svc.act('hd2', 'keep')).rejects.toThrow(/fixture refuses the Review answer/)
+    expect(decision('hd2')).toBeUndefined()
+    expect(proposal('hd2')).toMatchObject({ answer: null, answered_at: null })
+    expect(wellRows()).toEqual([])
+    expect((await svc.overview()).canUndo).toBe(false)
+
+    db.exec('DROP TRIGGER refuse_review_answer')
+    expect(await svc.act('hd2', 'keep')).toMatchObject({ ok: true, message: 'Kept — added to the well.' })
+    expect(decision('hd2')).toMatchObject({ state: 'included' }) // the decision the import promotes, as before
+    expect(proposal('hd2')).toMatchObject({ answer: 'keep' })
+    expect(wellRows().map((w) => w.id)).toEqual([decision('hd2')!.well_id])
   } finally {
     db.close()
   }
