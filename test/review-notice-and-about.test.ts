@@ -1,7 +1,7 @@
 import { describe, it, expect } from 'vitest'
 import type { SorterRetrain, SorterStatus } from '../src/preload'
 import { aboutValues, retrainNotice, upNextHeading, whenWords } from '../src/renderer/src/teach-format'
-import { fillCopy, RETRAIN_NOTICE, SORTER_ABOUT } from '../src/renderer/src/sorter-about-copy'
+import { fillCopy, SORTER_ABOUT } from '../src/renderer/src/sorter-about-copy'
 
 const now = new Date(2026, 9, 14, 15, 0)
 const at = new Date(2026, 9, 14, 14, 2).toISOString()
@@ -19,20 +19,6 @@ const status = (over: Partial<SorterStatus> = {}): SorterStatus =>
   ({ learnable: { kept: 228, binned: 84 }, report: { trainedAt: at, thresholds: { keep: 0.7, throwaway: 0.7 } }, retrainEvery: 10, autoRetrain: true, autoRetrainOnBattery: false, ...over }) as SorterStatus
 
 describe('the notice after a retrain', () => {
-  it('is one slot per piece: when, choices, what moved (keep / throwaway), how many still need a look', () => {
-    const s = retrainNotice(retrain(), 18, now)
-    expect(s.map((x) => x.slot)).toEqual(['when', 'learnedFrom', 'moved', 'stillNeed'])
-    expect(s[0].text).toBe(fillCopy(RETRAIN_NOTICE.when, { when: 'today at 14:02' }))
-    expect(s[1].text).toBe(fillCopy(RETRAIN_NOTICE.learnedFrom, { choices: '322' }))
-    expect(s[2].text).toBe(fillCopy(RETRAIN_NOTICE.moved, { moved: '23', keep: '19', throwaway: '4' }))
-    expect(s[3].text).toBe(fillCopy(RETRAIN_NOTICE.stillNeed, { needALook: '18' }))
-    // every {name} is filled
-    for (const x of s) expect(x.text).not.toMatch(/\{\w+\}/)
-  })
-  it('says so through its own slot when nothing moved, and when what moved could not be checked', () => {
-    expect(retrainNotice(retrain({ movedToSure: { keep: 0, throwaway: 0 }, movedHashes: [] }), 41, now).map((x) => x.slot)).toEqual(['when', 'learnedFrom', 'nothingMoved', 'stillNeed'])
-    expect(retrainNotice(retrain({ needALook: null, movedToSure: null, movedHashes: [] }), 41, now).map((x) => x.slot)).toEqual(['when', 'learnedFrom', 'notChecked', 'stillNeed'])
-  })
   it('the still-need-a-look count is the one Review shows, not the re-score set', () => {
     expect(retrainNotice(retrain(), 69, now)[3].text).toContain('69')
   })

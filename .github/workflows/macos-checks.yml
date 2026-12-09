@@ -49,3 +49,12 @@ jobs:
       - name: Run Search read Retry renderer journey
         if: ${{ !cancelled() && steps.browser.outcome == 'success' }}
         run: npm run test:search-read-retry
+      - name: Run Review renderer journey
+        if: ${{ !cancelled() && steps.browser.outcome == 'success' }}
+        run: npm run test:review-ui
+      - name: Run Air finder browser tests
+        if: ${{ !cancelled() && steps.browser.outcome == 'success' }}
+        run: npm run test:air-finder-dom
+      - name: Run Triage list browser tests
+        if: ${{ !cancelled() && steps.browser.outcome == 'success' }}
+        run: npm run test:triage-dom

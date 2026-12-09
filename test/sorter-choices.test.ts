@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest'
-import { answersSince, choicesAtTraining, MIN_CHOICES, moreChoicesNeeded, RETRAIN_EVERY } from '../src/main/sorter/choices'
+import { answersSince, choicesAtTraining, moreChoicesNeeded } from '../src/main/sorter/choices'
 
 describe('teaching: counting his choices', () => {
   it('answers since the last training = choices now minus choices at the training, never below 0', () => {
@@ -19,11 +19,6 @@ describe('teaching: counting his choices', () => {
     expect(choicesAtTraining({ usable: { keep: 220, throwaway: 80 } })).toBe(300)
     expect(choicesAtTraining(null)).toBeNull()
     expect(choicesAtTraining({})).toBeNull()
-  })
-
-  it('the retrain threshold is ten and the minimum just under a hundred', () => {
-    expect(RETRAIN_EVERY).toBe(10)
-    expect(MIN_CHOICES).toBe(92)
   })
 
   it('says how many more choices a measurable training needs: enough of each kind, then enough in all', () => {

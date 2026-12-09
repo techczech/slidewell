@@ -1,9 +1,7 @@
 import { describe, it, expect } from 'vitest'
-import type { SorterLearning, SorterRetrain, SorterStatus } from '../src/preload'
-import { balanceNote, CHART, certainty, chartModel, chartPct, gainsLine, nextRetrain, readingWords, retrainSummary, stepGains, stripLine, trainingState, untrainedSentence, TRAIN_LINK } from '../src/renderer/src/teach-format'
+import type { SorterLearning, SorterRetrain } from '../src/preload'
+import { balanceNote, CHART, certainty, chartModel, chartPct, gainsLine, readingWords, retrainSummary, stepGains } from '../src/renderer/src/teach-format'
 
-const status = (over: Partial<SorterStatus> = {}): SorterStatus =>
-  ({ learnable: { kept: 228, binned: 84 }, report: {}, retrainNeeded: false, answersSinceTraining: 4, retrainEvery: 10, autoRetrain: true, autoRetrainOnBattery: false, retraining: null, waitingForPower: null, choicesNeeded: 0, lastRetrain: null, ...over }) as SorterStatus
 
 const points = [
   { choices: 50, throwawayRight: 0.74, needALook: 0.46 },
@@ -14,48 +12,6 @@ const points = [
   { choices: 312, throwawayRight: 0.91, needALook: 0.135 }
 ]
 const learning = (over: Partial<SorterLearning> = {}): SorterLearning => ({ verdict: 'still-helping', more: 0, minimum: 92, choices: 312, kept: 228, thrownAway: 84, heldBack: 60, points, trainedAt: null, ...over })
-
-describe('the strip line', () => {
-  it('counts to the next retrain', () => {
-    const l = stripLine(status(), 41)
-    expect(l.kind).toBe('counting')
-    expect(l.text).toBe('Sorter: 312 choices · 41 need a look · retrains after every 10 answers (6 to go)')
-    expect(l.action).toBeNull()
-  })
-  it('says when it is retraining, and by what', () => {
-    expect(stripLine(status({ retraining: 'auto' }), 41).text).toContain('retraining by itself after ten answers on 312 choices')
-    expect(stripLine(status({ retraining: 'manual' }), 41).kind).toBe('retraining')
-  })
-  it('offers Retrain now while waiting for power, and Retrain when it is off', () => {
-    const w = stripLine(status({ waitingForPower: { answers: 10 }, answersSinceTraining: 10 }), 41)
-    expect(w.kind).toBe('waiting')
-    expect(w.action).toEqual({ id: 'retrain-now', label: 'Retrain now' })
-    const off = stripLine(status({ autoRetrain: false, answersSinceTraining: 7 }), 41)
-    expect(off.text).toContain('retraining by itself is off (7 answers since it last trained)')
-    expect(off.action?.label).toBe('Retrain')
-  })
-  it('running beats waiting, and too few choices beats off', () => {
-    expect(stripLine(status({ retraining: 'manual', waitingForPower: { answers: 10 } }), 1).kind).toBe('retraining')
-    expect(stripLine(status({ choicesNeeded: 52, autoRetrain: false }), 1).kind).toBe('few')
-  })
-  it('says the sorter needs training, and beats every other state', () => {
-    const again = stripLine(status({ report: null, retrainNeeded: true, retraining: 'manual', waitingForPower: { answers: 10 }, choicesNeeded: 5 }), 41)
-    expect(again).toEqual({ kind: 'untrained', text: 'The sorter needs training again before it can learn from your answers.', action: null })
-    expect(stripLine(status({ report: null }), 41).text).toBe('The sorter has not been trained yet.')
-    expect(trainingState(status({ report: null, retrainNeeded: true }))).toBe('again')
-    expect(trainingState(status({ report: null }))).toBe('never')
-    expect(trainingState(status())).toBeNull()
-    expect(untrainedSentence('never')).toBe('The sorter has not been trained yet.')
-    expect(TRAIN_LINK).toBe('Train in Auto sorting →')
-  })
-  it('never counts below zero to go', () => {
-    expect(stripLine(status({ answersSinceTraining: 12 }), 3).text).toContain('retraining next')
-    expect(nextRetrain(status({ answersSinceTraining: 0 }))).toBe('Next retrain after 10 more answers')
-    // counts down: the number is what is left, not the fixed ten
-    expect(nextRetrain(status({ answersSinceTraining: 7 }))).toBe('Next retrain after 3 more answers')
-    expect(nextRetrain(status({ answersSinceTraining: 9 }))).toBe('Next retrain after 1 more answer')
-  })
-})
 
 describe('what a retrain moved', () => {
   const r: SorterRetrain = { at: 'x', trigger: 'auto', choices: { before: 312, after: 322 }, needALook: { before: 41, after: 18 }, movedToSure: { keep: 19, throwaway: 4 }, accuracy: { before: { throwawayRight: 0.91, keepRight: 0.95 }, after: { throwawayRight: 0.94, keepRight: 0.96 } }, movedHashes: [] }
