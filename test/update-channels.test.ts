@@ -2,7 +2,10 @@ import { createHash } from 'node:crypto'
 import { describe, expect, it } from 'vitest'
 import { newerOffer, parseChannelFeed, RELEASE_ASSET_PREFIX, PUBLISHED_BUNDLE_ID } from '../src/shared/update-channels'
 import { UPDATE_IDENTITY } from '../src/shared/update-identity'
+import { readFileSync } from 'node:fs'
+import { join } from 'node:path'
 
+describe('update-channels', () => {
 const release = {
   version: '1.2.0', released: '2026-11-22', summary: ['Faster searches.'],
   notes: 'https://techczech.github.io/slidewell/#notes',
@@ -52,4 +55,13 @@ describe('SlideWell update feed', () => {
     expect(parse({ release, alpha: { ...alpha, version: '1.3.0-beta.10' } }).ok).toBe(false)
     expect(parse({ release, alpha: { ...alpha, notes: 'https://techczech.github.io/other-project/' } }).ok).toBe(false)
   })
+})
+})
+
+describe('published-feed', () => {
+// The feed GitHub Pages serves must pass the app's own reader; alpha.23's went out with a summary line over 120 characters.
+it('docs/updates.json is a feed the app accepts', () => {
+  const result = parseChannelFeed(readFileSync(join(__dirname, '..', 'docs', 'updates.json'), 'utf8'), UPDATE_IDENTITY.feedUrl)
+  expect(result).toMatchObject({ ok: true })
+})
 })
