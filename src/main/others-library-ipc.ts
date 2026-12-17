@@ -1,6 +1,6 @@
 import type { Dialog } from 'electron'
 import { lstatSync, readdirSync, realpathSync, rmSync } from 'fs'
-import { join } from 'path'
+import { basename, join } from 'path'
 import { archiveResults, listDecks, searchImages, type SearchFilters } from './archive'
 import { invalidateDeckMeta } from './deckmeta'
 import { runIngest } from './ingest'
@@ -22,15 +22,26 @@ interface Dependencies {
 }
 
 /**
- * What was on disk for a deck when the user was asked. The folder alone is not enough: importing
- * another PowerPoint of the same name rewrites presentation.json inside the existing folder.
+ * What was on disk for the shortlisted decks when the user was asked. A deck's folder alone is not
+ * enough: importing another PowerPoint of the same name rewrites presentation.json inside it. The
+ * decks folder itself counts too, or a delete could follow a link swapped in for it.
+ * Undefined when a path cannot be read or is not a real folder; nothing may be deleted then.
  */
-function deckState(dir: string): string {
-  return [dir, join(dir, 'presentation.json')].map((path, i) => {
-    const s = lstatSync(path, { bigint: true, throwIfNoEntry: false })
-    if (!s) return 'absent'
-    return i === 0 ? `${s.dev}:${s.ino}` : `${s.dev}:${s.ino}:${s.size}:${s.mtimeNs}`
-  }).join('|')
+function decksOnDisk(extracted: string, ids: string[]): string | undefined {
+  const stat = (path: string) => lstatSync(path, { bigint: true, throwIfNoEntry: false })
+  try {
+    const states: string[] = []
+    for (const dir of [extracted, ...ids.map((id) => join(extracted, id))]) {
+      const folder = stat(dir)
+      if (folder && !folder.isDirectory()) return undefined
+      states.push(folder ? `${folder.dev}:${folder.ino}` : 'absent')
+      const deck = folder && dir !== extracted ? stat(join(dir, 'presentation.json')) : undefined
+      states.push(deck ? `${deck.dev}:${deck.ino}:${deck.size}:${deck.mtimeNs}` : 'absent')
+    }
+    return states.join('\n')
+  } catch {
+    return undefined
+  }
 }
 
 export function install(deps: Dependencies): void {
@@ -120,9 +131,10 @@ export function install(deps: Dependencies): void {
       for (const id of [...ids]) if (!hit.has(id)) ids.delete(id)
     }
     const idList = [...ids].filter(Boolean)
-    if (idList.length === 0) return { ok: false, deleted: 0 }
-    const deckStates = (): string => idList.map((id) => deckState(join(approved.path, 'extracted', id))).join('\n')
-    const asked = deckStates()
+    if (idList.length === 0 || idList.some((id) => id === '.' || id === '..' || basename(id) !== id)) return { ok: false, deleted: 0 }
+    const extracted = join(approved.path, 'extracted')
+    const asked = decksOnDisk(extracted, idList)
+    if (asked === undefined) return { ok: false, deleted: 0 }
     const res = await dialog.showMessageBox({
       type: 'warning',
       buttons: ['Cancel', `Delete ${idList.length}`],
@@ -133,10 +145,10 @@ export function install(deps: Dependencies): void {
     })
     if (res.response !== 1) return { ok: false, cancelled: true }
     // Anything different from what was asked about (an import or a sync got there first) → delete nothing.
-    if (!deletionStillApproved(approved) || deckStates() !== asked) return { ok: false, deleted: 0, changed: true }
+    if (!deletionStillApproved(approved) || decksOnDisk(extracted, idList) !== asked) return { ok: false, deleted: 0, changed: true }
     for (const id of idList) {
       try {
-        rmSync(join(approved.path, 'extracted', id), { recursive: true, force: true })
+        rmSync(join(extracted, id), { recursive: true, force: true })
       } catch {
         /* best-effort */
       }
