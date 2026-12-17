@@ -718,7 +718,8 @@ const api = {
     scanVault: (): Promise<number> => ipcRenderer.invoke('well:scan-vault'),
     // Delete every Others' Library deck matching the current query + filters, then rebuild its
     // index (ADR-0031). No filter → deletes the whole Others' Library. Never touches your archive.
-    deleteOthersMatching: (query: string, filters: SearchFilters): Promise<{ ok: boolean; deleted?: number; cancelled?: boolean }> =>
+    // changed: the library or a matching deck changed while the dialog was open, so nothing was deleted.
+    deleteOthersMatching: (query: string, filters: SearchFilters): Promise<{ ok: boolean; deleted?: number; cancelled?: boolean; changed?: boolean }> =>
       ipcRenderer.invoke('others:delete-matching', query, filters)
   },
   settings: {

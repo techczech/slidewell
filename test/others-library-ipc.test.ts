@@ -124,3 +124,24 @@ it("still clears a stable Others' Library without removing the personal archive"
   expect(existsSync(join(others, 'registry'))).toBe(false)
   expect(readFileSync(marker, 'utf8')).toBe('unchanged')
 })
+
+// A re-import of a same-named PowerPoint rewrites presentation.json inside the existing folder, so
+// the folder's own identity stays the same; a sync can swap the whole folder.
+it.each(['re-imported in place', 'swapped for another folder'])('deletes nothing when a shortlisted deck is %s while the dialog is open', async (how) => {
+  const { others, matching, kept, showMessageBox, invoke } = fixture()
+  vi.mocked(listDecks).mockResolvedValue([{ id: 'matching' }, { id: 'kept' }] as Awaited<ReturnType<typeof listDecks>>)
+  for (const deck of [matching, kept]) writeFileSync(join(deck, 'presentation.json'), 'reviewed deck')
+  showMessageBox.mockImplementationOnce(async () => {
+    if (how.startsWith('swapped')) {
+      renameSync(matching, join(others, 'moved-away'))
+      mkdirSync(matching)
+    }
+    writeFileSync(join(matching, 'presentation.json'), 'a different deck')
+    return { response: 1, checkboxChecked: false }
+  })
+
+  await expect(invoke('others:delete-matching', '', {})).resolves.toEqual({ ok: false, deleted: 0, changed: true })
+  expect(readFileSync(join(matching, 'presentation.json'), 'utf8')).toBe('a different deck')
+  expect(readFileSync(join(kept, 'presentation.json'), 'utf8')).toBe('reviewed deck')
+  expect(existsSync(join(others, 'registry'))).toBe(true)
+})

@@ -21,6 +21,18 @@ interface Dependencies {
   sendConvertLine: (line: string) => void
 }
 
+/**
+ * What was on disk for a deck when the user was asked. The folder alone is not enough: importing
+ * another PowerPoint of the same name rewrites presentation.json inside the existing folder.
+ */
+function deckState(dir: string): string {
+  return [dir, join(dir, 'presentation.json')].map((path, i) => {
+    const s = lstatSync(path, { bigint: true, throwIfNoEntry: false })
+    if (!s) return 'absent'
+    return i === 0 ? `${s.dev}:${s.ino}` : `${s.dev}:${s.ino}:${s.size}:${s.mtimeNs}`
+  }).join('|')
+}
+
 export function install(deps: Dependencies): void {
   const { appHandle, dialog, archiveRoot, archiveAvailable, othersArchiveRootResolved, othersArchiveAvailable, readConfig, writeConfig, cacheDir, python, sendConvertLine } = deps
   function checkedDeletionRoot(root: string) {
@@ -109,6 +121,8 @@ export function install(deps: Dependencies): void {
     }
     const idList = [...ids].filter(Boolean)
     if (idList.length === 0) return { ok: false, deleted: 0 }
+    const deckStates = (): string => idList.map((id) => deckState(join(approved.path, 'extracted', id))).join('\n')
+    const asked = deckStates()
     const res = await dialog.showMessageBox({
       type: 'warning',
       buttons: ['Cancel', `Delete ${idList.length}`],
@@ -118,7 +132,8 @@ export function install(deps: Dependencies): void {
       detail: 'Removed from this separate store only — your own archive and the source files are untouched.'
     })
     if (res.response !== 1) return { ok: false, cancelled: true }
-    if (!deletionStillApproved(approved)) return { ok: false, deleted: 0 }
+    // Anything different from what was asked about (an import or a sync got there first) → delete nothing.
+    if (!deletionStillApproved(approved) || deckStates() !== asked) return { ok: false, deleted: 0, changed: true }
     for (const id of idList) {
       try {
         rmSync(join(approved.path, 'extracted', id), { recursive: true, force: true })
