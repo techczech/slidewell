@@ -80,6 +80,30 @@ describe('convert into an existing talk folder', () => {
     expect(readFileSync(join(outDir, backups[0], 'assets', 'a.png'), 'utf8')).toBe('MY OWN IMAGE')
   })
 
+  it('also keeps a copy of a file that arrives while the warning is open', async () => {
+    const { root, outDir, stub } = talkFolder()
+    const abstract = join(outDir, 'garden-talk-abstract.md')
+    const r = await convertPptxToOutline(
+      {
+        archiveRoot: root,
+        python: stub,
+        pptxPath: join(root, 'deck.pptx'),
+        outDir,
+        ocr: false,
+        confirmReplace: async () => {
+          writeFileSync(abstract, 'MY ABSTRACT, JUST SYNCED\n')
+          return true
+        }
+      },
+      () => {}
+    )
+    expect(r.ok).toBe(true)
+    expect(readFileSync(abstract, 'utf8')).not.toContain('JUST SYNCED')
+    const backup = readdirSync(outDir).find((n) => n.startsWith('before-convert-'))!
+    expect(readFileSync(join(outDir, backup, 'garden-talk-abstract.before-convert.md'), 'utf8')).toBe('MY ABSTRACT, JUST SYNCED\n')
+    expect(readFileSync(join(outDir, backup, 'garden-talk-outline.before-convert.md'), 'utf8')).toBe('MY EDITED OUTLINE\n')
+  })
+
   it('two converts in the same second keep separate backups', async () => {
     vi.useFakeTimers({ toFake: ['Date'] })
     vi.setSystemTime(new Date(2026, 11, 8, 15, 30, 12))

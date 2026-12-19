@@ -1,4 +1,4 @@
-import { existsSync, mkdtempSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdtempSync, mkdirSync, readFileSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import type { IpcMainInvokeEvent } from 'electron'
@@ -123,4 +123,66 @@ it("still clears a stable Others' Library without removing the personal archive"
   expect(existsSync(kept)).toBe(false)
   expect(existsSync(join(others, 'registry'))).toBe(false)
   expect(readFileSync(marker, 'utf8')).toBe('unchanged')
+})
+
+// A re-import of a same-named PowerPoint rewrites presentation.json inside the existing folder, so
+// the folder's own identity stays the same; a sync can swap the whole folder.
+it.each(['re-imported in place', 'swapped for another folder'])('deletes nothing when a shortlisted deck is %s while the dialog is open', async (how) => {
+  const { others, matching, kept, showMessageBox, invoke } = fixture()
+  vi.mocked(listDecks).mockResolvedValue([{ id: 'matching' }, { id: 'kept' }] as Awaited<ReturnType<typeof listDecks>>)
+  for (const deck of [matching, kept]) writeFileSync(join(deck, 'presentation.json'), 'reviewed deck')
+  showMessageBox.mockImplementationOnce(async () => {
+    if (how.startsWith('swapped')) {
+      renameSync(matching, join(others, 'moved-away'))
+      mkdirSync(matching)
+    }
+    writeFileSync(join(matching, 'presentation.json'), 'a different deck')
+    return { response: 1, checkboxChecked: false }
+  })
+
+  await expect(invoke('others:delete-matching', '', {})).resolves.toEqual({ ok: false, deleted: 0, changed: true })
+  expect(readFileSync(join(matching, 'presentation.json'), 'utf8')).toBe('a different deck')
+  expect(readFileSync(join(kept, 'presentation.json'), 'utf8')).toBe('reviewed deck')
+  expect(existsSync(join(others, 'registry'))).toBe(true)
+})
+
+it('does not follow the decks folder when it is swapped for a link while the dialog is open', async () => {
+  const { others, showMessageBox, invoke } = fixture()
+  vi.mocked(listDecks).mockResolvedValue([{ id: 'matching' }] as Awaited<ReturnType<typeof listDecks>>)
+  const extracted = join(others, 'extracted')
+  const moved = join(others, 'moved-away')
+  writeFileSync(join(extracted, 'matching', 'presentation.json'), 'only copy')
+  showMessageBox.mockImplementationOnce(async () => {
+    renameSync(extracted, moved)
+    symlinkSync(moved, extracted)
+    return { response: 1, checkboxChecked: false }
+  })
+
+  await expect(invoke('others:delete-matching', '', {})).resolves.toEqual({ ok: false, deleted: 0, changed: true })
+  expect(readFileSync(join(moved, 'matching', 'presentation.json'), 'utf8')).toBe('only copy')
+})
+
+it('refuses, rather than fails, when a shortlisted deck becomes a plain file while the dialog is open', async () => {
+  const { others, matching, kept, showMessageBox, invoke } = fixture()
+  vi.mocked(listDecks).mockResolvedValue([{ id: 'matching' }, { id: 'kept' }] as Awaited<ReturnType<typeof listDecks>>)
+  showMessageBox.mockImplementationOnce(async () => {
+    renameSync(matching, join(others, 'moved-away'))
+    writeFileSync(matching, 'a file')
+    return { response: 1, checkboxChecked: false }
+  })
+
+  await expect(invoke('others:delete-matching', '', {})).resolves.toEqual({ ok: false, deleted: 0, changed: true })
+  expect(readFileSync(matching, 'utf8')).toBe('a file')
+  expect(existsSync(kept)).toBe(true)
+})
+
+it.each(['..', '../registry', 'kept/nested'])('refuses before asking when a deck id is the path %s', async (id) => {
+  const { others, kept, showMessageBox, invoke } = fixture()
+  vi.mocked(listDecks).mockResolvedValue([{ id }] as Awaited<ReturnType<typeof listDecks>>)
+  mkdirSync(join(kept, 'nested'))
+
+  await expect(invoke('others:delete-matching', '', {})).resolves.toEqual({ ok: false, deleted: 0 })
+  expect(showMessageBox).not.toHaveBeenCalled()
+  expect(existsSync(join(kept, 'nested'))).toBe(true)
+  expect(existsSync(join(others, 'registry'))).toBe(true)
 })

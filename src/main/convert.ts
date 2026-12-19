@@ -202,7 +202,8 @@ async function convertInto(opts: ConvertOpts, onLine: (s: string) => void): Prom
       if (existsSync(from)) assetRels.set(join('assets', basename(src)), from)
       else onLine(`⚠ media missing, reference kept: ${src}`)
     }
-    const clashing = [outlineRel, abstractRel, ...assetRels.keys()].filter((rel) => existsSync(join(opts.outDir, rel)))
+    const findClashing = (): string[] => [outlineRel, abstractRel, ...assetRels.keys()].filter((rel) => existsSync(join(opts.outDir, rel)))
+    let clashing = findClashing()
     let backupDir: string | null = null
     if (clashing.length > 0) {
       const base = `before-convert-${stamp()}`
@@ -210,6 +211,7 @@ async function convertInto(opts: ConvertOpts, onLine: (s: string) => void): Prom
         onLine(`Cancelled — nothing in ${basename(opts.outDir)} was changed.`)
         return { ok: false, cancelled: true }
       }
+      clashing = findClashing() // look again: a file may have arrived (a sync, another app) while the warning was open
       backupDir = reserveBackupDir(opts.outDir, base)
       for (const rel of clashing) {
         const to = join(backupDir, backupName(rel))
