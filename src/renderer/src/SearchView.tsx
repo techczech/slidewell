@@ -329,7 +329,7 @@ export function useSearchView({
       setToast(`Deleted ${r.deleted ?? 0} presentation${r.deleted === 1 ? '' : 's'} from Others' Library`)
       setRefreshKey((k) => k + 1)
     } else if (!r.cancelled) {
-      setToast(r.changed ? 'Others’ Library changed while you were deciding — nothing deleted. Try again.' : 'Nothing matched — nothing deleted')
+      setToast(r.changed ? 'Others’ Library changed or an import is in progress. Nothing deleted. Try again.' : 'Nothing matched — nothing deleted')
     }
   }, [debounced, filters, setToast])
 

@@ -95,7 +95,27 @@ export interface IngestOpts {
   targetPath?: string
 }
 
+// An extractor can pause between writes, even across the entire delete confirmation.
+// Count overlapping imports through their last step, including cancellation and failure.
+let othersImports = 0
+let othersImportVersion = 0
+
+export function idleOthersImportVersion(): number | undefined {
+  return othersImports === 0 ? othersImportVersion : undefined
+}
+
 export async function runIngest(opts: IngestOpts, onLine: (s: string) => void): Promise<{ ok: boolean }> {
+  if (opts.mode !== 'path' || opts.dataRoot === opts.engineRoot) return runPipeline(opts, onLine)
+  othersImports++
+  othersImportVersion++
+  try {
+    return await runPipeline(opts, onLine)
+  } finally {
+    othersImports--
+  }
+}
+
+async function runPipeline(opts: IngestOpts, onLine: (s: string) => void): Promise<{ ok: boolean }> {
   cancelled = false
   const cwd = opts.engineRoot
   const data = opts.dataRoot

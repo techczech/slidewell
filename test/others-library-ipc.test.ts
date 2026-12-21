@@ -13,7 +13,6 @@ vi.mock('../src/main/archive', () => ({
   searchImages: vi.fn(async () => [])
 }))
 vi.mock('../src/main/deckmeta', () => ({ invalidateDeckMeta: vi.fn() }))
-vi.mock('../src/main/ingest', () => ({ runIngest: vi.fn() }))
 
 const scratch: string[] = []
 afterEach(() => {
@@ -185,4 +184,26 @@ it.each(['..', '../registry', 'kept/nested'])('refuses before asking when a deck
   expect(showMessageBox).not.toHaveBeenCalled()
   expect(existsSync(join(kept, 'nested'))).toBe(true)
   expect(existsSync(join(others, 'registry'))).toBe(true)
+})
+
+it('keeps the entire shortlist when an import overwrites media before saving presentation.json', async () => {
+  const { others, matching, kept, showMessageBox, invoke } = fixture()
+  vi.mocked(listDecks).mockResolvedValue([{ id: 'kept' }, { id: 'matching' }] as Awaited<ReturnType<typeof listDecks>>)
+  for (const deck of [matching, kept]) writeFileSync(join(deck, 'presentation.json'), 'reviewed deck')
+  const media = join(matching, 'media', 'matching')
+  mkdirSync(media, { recursive: true })
+  const image = join(media, 'slide_1_2.png')
+  writeFileSync(image, 'old image')
+  mkdirSync(join(others, 'media-store'))
+  showMessageBox.mockImplementationOnce(async () => {
+    writeFileSync(image, 'partially imported image')
+    return { response: 1, checkboxChecked: false }
+  })
+
+  await expect(invoke('others:delete-matching', '', {})).resolves.toEqual({ ok: false, deleted: 0, changed: true })
+  expect(readFileSync(image, 'utf8')).toBe('partially imported image')
+  expect(readFileSync(join(matching, 'presentation.json'), 'utf8')).toBe('reviewed deck')
+  expect(readFileSync(join(kept, 'presentation.json'), 'utf8')).toBe('reviewed deck')
+  expect(existsSync(join(others, 'registry'))).toBe(true)
+  expect(existsSync(join(others, 'media-store'))).toBe(true)
 })

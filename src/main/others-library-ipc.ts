@@ -1,9 +1,10 @@
 import type { Dialog } from 'electron'
+import { createHash } from 'node:crypto'
 import { lstatSync, readdirSync, realpathSync, rmSync } from 'fs'
 import { basename, join } from 'path'
 import { archiveResults, listDecks, searchImages, type SearchFilters } from './archive'
 import { invalidateDeckMeta } from './deckmeta'
-import { runIngest } from './ingest'
+import { idleOthersImportVersion, runIngest } from './ingest'
 import { foldersOverlap } from './settings-rules'
 import type { AppHandle } from './app-handle'
 
@@ -21,24 +22,32 @@ interface Dependencies {
   sendConvertLine: (line: string) => void
 }
 
-/**
- * What was on disk for the shortlisted decks when the user was asked. A deck's folder alone is not
- * enough: importing another PowerPoint of the same name rewrites presentation.json inside it. The
- * decks folder itself counts too, or a delete could follow a link swapped in for it.
- * Undefined when a path cannot be read or is not a real folder; nothing may be deleted then.
- */
+// Core A overwrites nested media and screenshots before it writes presentation.json.
+// Compare metadata throughout each shortlisted deck without reading the media or following links.
 function decksOnDisk(extracted: string, ids: string[]): string | undefined {
-  const stat = (path: string) => lstatSync(path, { bigint: true, throwIfNoEntry: false })
-  try {
-    const states: string[] = []
-    for (const dir of [extracted, ...ids.map((id) => join(extracted, id))]) {
-      const folder = stat(dir)
-      if (folder && !folder.isDirectory()) return undefined
-      states.push(folder ? `${folder.dev}:${folder.ino}` : 'absent')
-      const deck = folder && dir !== extracted ? stat(join(dir, 'presentation.json')) : undefined
-      states.push(deck ? `${deck.dev}:${deck.ino}:${deck.size}:${deck.mtimeNs}` : 'absent')
+  const snapshot = createHash('sha256')
+  function visit(path: string, requireDirectory: boolean): boolean {
+    const entry = lstatSync(path, { bigint: true })
+    if (requireDirectory && !entry.isDirectory()) return false
+    if (!entry.isDirectory() && !entry.isFile()) return false
+    snapshot.update(JSON.stringify(path))
+    snapshot.update(`${entry.dev}:${entry.ino}:${entry.mode}:${entry.size}:${entry.mtimeNs}:${entry.ctimeNs}\n`)
+    if (entry.isDirectory()) {
+      for (const name of readdirSync(path).sort()) {
+        if (!visit(join(path, name), false)) return false
+      }
     }
-    return states.join('\n')
+    return true
+  }
+
+  try {
+    const folder = lstatSync(extracted, { bigint: true })
+    if (!folder.isDirectory()) return undefined
+    snapshot.update(`${folder.dev}:${folder.ino}\n`)
+    for (const id of ids) {
+      if (!visit(join(extracted, id), true)) return undefined
+    }
+    return snapshot.digest('hex')
   } catch {
     return undefined
   }
@@ -104,6 +113,8 @@ export function install(deps: Dependencies): void {
     const root = othersArchiveRootResolved()
     const approved = checkedDeletionRoot(root)
     if (!approved || !othersArchiveAvailable()) return { ok: false, deleted: 0 }
+    const importVersion = idleOthersImportVersion()
+    if (importVersion === undefined) return { ok: false, deleted: 0, changed: true }
     const f: SearchFilters = { ...filters, owner: 'all', library: 'others' }
     // Decks matching the deck-level filters; narrowed to those with matching content when there's free text.
     const ids = new Set<string>()
@@ -145,7 +156,9 @@ export function install(deps: Dependencies): void {
     })
     if (res.response !== 1) return { ok: false, cancelled: true }
     // Anything different from what was asked about (an import or a sync got there first) → delete nothing.
-    if (!deletionStillApproved(approved) || decksOnDisk(extracted, idList) !== asked) return { ok: false, deleted: 0, changed: true }
+    if (idleOthersImportVersion() !== importVersion || !deletionStillApproved(approved) || decksOnDisk(extracted, idList) !== asked) {
+      return { ok: false, deleted: 0, changed: true }
+    }
     for (const id of idList) {
       try {
         rmSync(join(extracted, id), { recursive: true, force: true })
