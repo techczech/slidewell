@@ -95,23 +95,25 @@ export interface IngestOpts {
   targetPath?: string
 }
 
-// An extractor can pause between writes, even across the entire delete confirmation.
-// Count overlapping imports through their last step, including cancellation and failure.
-let othersImports = 0
-let othersImportVersion = 0
+// Imports and post-delete rebuilds both write into the separate library. Remember starts
+// even if a whole pipeline fits inside the confirmation, and count overlapping runs.
+const activeOthers = { import: 0, reindex: 0 }
+let othersVersion = 0
 
-export function idleOthersImportVersion(): number | undefined {
-  return othersImports === 0 ? othersImportVersion : undefined
+export function othersLibraryActivity() {
+  const busy = activeOthers.import ? 'import' : activeOthers.reindex ? 'reindex' : undefined
+  return { version: othersVersion, busy } as const
 }
 
 export async function runIngest(opts: IngestOpts, onLine: (s: string) => void): Promise<{ ok: boolean }> {
-  if (opts.mode !== 'path' || opts.dataRoot === opts.engineRoot) return runPipeline(opts, onLine)
-  othersImports++
-  othersImportVersion++
+  if (opts.dataRoot === opts.engineRoot) return runPipeline(opts, onLine)
+  const kind = opts.mode === 'reindex' ? 'reindex' : 'import'
+  activeOthers[kind]++
+  othersVersion++
   try {
     return await runPipeline(opts, onLine)
   } finally {
-    othersImports--
+    activeOthers[kind]--
   }
 }
 

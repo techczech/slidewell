@@ -4,7 +4,7 @@ import { lstatSync, readdirSync, realpathSync, rmSync } from 'fs'
 import { basename, join } from 'path'
 import { archiveResults, listDecks, searchImages, type SearchFilters } from './archive'
 import { invalidateDeckMeta } from './deckmeta'
-import { idleOthersImportVersion, runIngest } from './ingest'
+import { othersLibraryActivity, runIngest } from './ingest'
 import { foldersOverlap } from './settings-rules'
 import type { AppHandle } from './app-handle'
 
@@ -110,11 +110,11 @@ export function install(deps: Dependencies): void {
   // filters, then rebuild the index from what remains. No filter → deletes the whole library.
   // Scoped to the Others' Library only — never the personal archive.
   appHandle('others:delete-matching', async (_e, query: string, filters: SearchFilters) => {
+    const initial = othersLibraryActivity()
+    if (initial.busy) return { ok: false, deleted: 0, reason: initial.busy }
     const root = othersArchiveRootResolved()
     const approved = checkedDeletionRoot(root)
-    if (!approved || !othersArchiveAvailable()) return { ok: false, deleted: 0 }
-    const importVersion = idleOthersImportVersion()
-    if (importVersion === undefined) return { ok: false, deleted: 0, changed: true }
+    if (!approved || !othersArchiveAvailable()) return { ok: false, deleted: 0, reason: 'unchecked' }
     const f: SearchFilters = { ...filters, owner: 'all', library: 'others' }
     // Decks matching the deck-level filters; narrowed to those with matching content when there's free text.
     const ids = new Set<string>()
@@ -141,11 +141,14 @@ export function install(deps: Dependencies): void {
       }
       for (const id of [...ids]) if (!hit.has(id)) ids.delete(id)
     }
+    const listed = othersLibraryActivity()
+    if (listed.busy) return { ok: false, deleted: 0, reason: listed.busy }
+    if (listed.version !== initial.version) return { ok: false, deleted: 0, changed: true }
     const idList = [...ids].filter(Boolean)
     if (idList.length === 0 || idList.some((id) => id === '.' || id === '..' || basename(id) !== id)) return { ok: false, deleted: 0 }
     const extracted = join(approved.path, 'extracted')
     const asked = decksOnDisk(extracted, idList)
-    if (asked === undefined) return { ok: false, deleted: 0 }
+    if (asked === undefined) return { ok: false, deleted: 0, reason: 'unchecked' }
     const res = await dialog.showMessageBox({
       type: 'warning',
       buttons: ['Cancel', `Delete ${idList.length}`],
@@ -156,7 +159,9 @@ export function install(deps: Dependencies): void {
     })
     if (res.response !== 1) return { ok: false, cancelled: true }
     // Anything different from what was asked about (an import or a sync got there first) → delete nothing.
-    if (idleOthersImportVersion() !== importVersion || !deletionStillApproved(approved) || decksOnDisk(extracted, idList) !== asked) {
+    const confirmed = othersLibraryActivity()
+    if (confirmed.busy) return { ok: false, deleted: 0, reason: confirmed.busy }
+    if (confirmed.version !== initial.version || !deletionStillApproved(approved) || decksOnDisk(extracted, idList) !== asked) {
       return { ok: false, deleted: 0, changed: true }
     }
     for (const id of idList) {
