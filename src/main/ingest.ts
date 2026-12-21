@@ -95,7 +95,29 @@ export interface IngestOpts {
   targetPath?: string
 }
 
+// Imports and post-delete rebuilds both write into the separate library. Remember starts
+// even if a whole pipeline fits inside the confirmation, and count overlapping runs.
+const activeOthers = { import: 0, reindex: 0 }
+let othersVersion = 0
+
+export function othersLibraryActivity() {
+  const busy = activeOthers.import ? 'import' : activeOthers.reindex ? 'reindex' : undefined
+  return { version: othersVersion, busy } as const
+}
+
 export async function runIngest(opts: IngestOpts, onLine: (s: string) => void): Promise<{ ok: boolean }> {
+  if (opts.dataRoot === opts.engineRoot) return runPipeline(opts, onLine)
+  const kind = opts.mode === 'reindex' ? 'reindex' : 'import'
+  activeOthers[kind]++
+  othersVersion++
+  try {
+    return await runPipeline(opts, onLine)
+  } finally {
+    activeOthers[kind]--
+  }
+}
+
+async function runPipeline(opts: IngestOpts, onLine: (s: string) => void): Promise<{ ok: boolean }> {
   cancelled = false
   const cwd = opts.engineRoot
   const data = opts.dataRoot

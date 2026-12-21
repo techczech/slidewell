@@ -5,6 +5,7 @@ import type { IpcMainInvokeEvent } from 'electron'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { archiveResults, listDecks } from '../src/main/archive'
 import type { AppHandle } from '../src/main/app-handle'
+import { cancelIngest, runIngest } from '../src/main/ingest'
 import { install } from '../src/main/others-library-ipc'
 
 vi.mock('../src/main/archive', () => ({
@@ -13,7 +14,6 @@ vi.mock('../src/main/archive', () => ({
   searchImages: vi.fn(async () => [])
 }))
 vi.mock('../src/main/deckmeta', () => ({ invalidateDeckMeta: vi.fn() }))
-vi.mock('../src/main/ingest', () => ({ runIngest: vi.fn() }))
 
 const scratch: string[] = []
 afterEach(() => {
@@ -21,7 +21,9 @@ afterEach(() => {
   vi.clearAllMocks()
 })
 
-function fixture(overlap = false) {
+const fakePython = join(__dirname, 'fixtures', 'others-library-python.sh')
+
+function fixture(overlap = false, onRebuild?: (line: string) => void) {
   const root = mkdtempSync(join(tmpdir(), 'sw-others-ipc-'))
   scratch.push(root)
   const personal = join(root, 'personal')
@@ -39,14 +41,14 @@ function fixture(overlap = false) {
     appHandle: (channel, handler) => void handlers.set(channel, handler),
     dialog: { showMessageBox, showOpenDialog: vi.fn(async () => ({ canceled: true, filePaths: [] })) },
     archiveRoot: () => currentPersonal,
-    archiveAvailable: () => false,
+    archiveAvailable: () => Boolean(onRebuild),
     othersArchiveRootResolved: () => others,
     othersArchiveAvailable: () => true,
     readConfig: () => ({}),
     writeConfig: vi.fn(),
     cacheDir: () => root,
-    python: () => 'python3',
-    sendConvertLine: vi.fn()
+    python: () => fakePython,
+    sendConvertLine: onRebuild ?? vi.fn()
   })
   const invoke = (channel: string, ...args: unknown[]) => handlers.get(channel)!({} as IpcMainInvokeEvent, ...args)
   return { personal, others, matching, kept, marker, showMessageBox, invoke, setPersonal: (path: string) => { currentPersonal = path } }
@@ -185,4 +187,75 @@ it.each(['..', '../registry', 'kept/nested'])('refuses before asking when a deck
   expect(showMessageBox).not.toHaveBeenCalled()
   expect(existsSync(join(kept, 'nested'))).toBe(true)
   expect(existsSync(join(others, 'registry'))).toBe(true)
+})
+
+it('keeps the entire shortlist when an import overwrites media before saving presentation.json', async () => {
+  const { others, matching, kept, showMessageBox, invoke } = fixture()
+  vi.mocked(listDecks).mockResolvedValue([{ id: 'kept' }, { id: 'matching' }] as Awaited<ReturnType<typeof listDecks>>)
+  for (const deck of [matching, kept]) writeFileSync(join(deck, 'presentation.json'), 'reviewed deck')
+  const media = join(matching, 'media', 'matching')
+  mkdirSync(media, { recursive: true })
+  const image = join(media, 'slide_1_2.png')
+  writeFileSync(image, 'old image')
+  mkdirSync(join(others, 'media-store'))
+  showMessageBox.mockImplementationOnce(async () => {
+    writeFileSync(image, 'partially imported image')
+    return { response: 1, checkboxChecked: false }
+  })
+
+  await expect(invoke('others:delete-matching', '', {})).resolves.toEqual({ ok: false, deleted: 0, changed: true })
+  expect(readFileSync(image, 'utf8')).toBe('partially imported image')
+  expect(readFileSync(join(matching, 'presentation.json'), 'utf8')).toBe('reviewed deck')
+  expect(readFileSync(join(kept, 'presentation.json'), 'utf8')).toBe('reviewed deck')
+  expect(existsSync(join(others, 'registry'))).toBe(true)
+  expect(existsSync(join(others, 'media-store'))).toBe(true)
+})
+
+it.each(['completed', 'cancelled', 'failed', 'threw'])('blocks deletion during import and releases it afterwards (%s)', async (outcome) => {
+  const { personal, others, matching, showMessageBox, invoke } = fixture()
+  vi.mocked(listDecks).mockResolvedValue([{ id: 'matching' }] as Awaited<ReturnType<typeof listDecks>>)
+  const pipeline = runIngest({
+    engineRoot: personal, dataRoot: others, python: fakePython, mode: 'path', targetPath: outcome + '.pptx'
+  }, () => {
+    if (outcome === 'threw') throw new Error('pipeline interrupted')
+  })
+  // Invoke before yielding to the child process, so even a fast exit cannot race the check.
+  const blocked = invoke('others:delete-matching', '', {})
+  if (outcome === 'cancelled') cancelIngest()
+  if (outcome === 'threw') await expect(pipeline).rejects.toThrow('pipeline interrupted')
+  else await expect(pipeline).resolves.toEqual({ ok: outcome === 'completed' })
+
+  await expect(blocked).resolves.toEqual({ ok: false, deleted: 0, reason: 'import' })
+  expect(showMessageBox).not.toHaveBeenCalled()
+  expect(existsSync(matching)).toBe(true)
+  await expect(invoke('others:delete-matching', '', {})).resolves.toEqual({ ok: true, deleted: 1 })
+  expect(existsSync(matching)).toBe(false)
+})
+
+it('blocks a second delete during the first delete’s rebuild and releases it afterwards', async () => {
+  let second: unknown
+  const { matching, kept, showMessageBox, invoke } = fixture(false, (line) => {
+    if (line.includes('Rebuild slide & image index')) second = invoke('others:delete-matching', '', {})
+  })
+  vi.mocked(listDecks)
+    .mockResolvedValueOnce([{ id: 'matching' }] as Awaited<ReturnType<typeof listDecks>>)
+    .mockResolvedValue([{ id: 'kept' }] as Awaited<ReturnType<typeof listDecks>>)
+
+  await expect(invoke('others:delete-matching', '', {})).resolves.toEqual({ ok: true, deleted: 1 })
+  await expect(second).resolves.toEqual({ ok: false, deleted: 0, reason: 'reindex' })
+  expect(showMessageBox).toHaveBeenCalledTimes(1)
+  expect(existsSync(matching)).toBe(false)
+  expect(existsSync(kept)).toBe(true)
+  await expect(invoke('others:delete-matching', '', {})).resolves.toEqual({ ok: true, deleted: 1 })
+  expect(existsSync(kept)).toBe(false)
+})
+
+it('reports an uncheckable shortlist before confirmation instead of saying nothing matched', async () => {
+  const { matching, kept, showMessageBox, invoke } = fixture()
+  vi.mocked(listDecks).mockResolvedValue([{ id: 'matching' }] as Awaited<ReturnType<typeof listDecks>>)
+  symlinkSync(kept, join(matching, 'media'))
+  await expect(invoke('others:delete-matching', '', {})).resolves.toEqual({ ok: false, deleted: 0, reason: 'unchecked' })
+  expect(showMessageBox).not.toHaveBeenCalled()
+  expect(existsSync(matching)).toBe(true)
+  expect(existsSync(kept)).toBe(true)
 })

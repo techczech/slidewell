@@ -328,8 +328,14 @@ export function useSearchView({
     if (r.ok) {
       setToast(`Deleted ${r.deleted ?? 0} presentation${r.deleted === 1 ? '' : 's'} from Others' Library`)
       setRefreshKey((k) => k + 1)
+    } else if (r.reason === 'import') {
+      setToast('An import into Others’ Library is running. Nothing deleted. Try again when it finishes.')
+    } else if (r.reason === 'reindex') {
+      setToast('SlideWell is rebuilding Others’ Library. Nothing deleted. Try again when it finishes.')
+    } else if (r.reason === 'unchecked') {
+      setToast('SlideWell couldn’t check the presentations in Others’ Library. Nothing deleted.')
     } else if (!r.cancelled) {
-      setToast(r.changed ? 'Others’ Library changed while you were deciding — nothing deleted. Try again.' : 'Nothing matched — nothing deleted')
+      setToast(r.changed ? 'Others’ Library changed. Nothing deleted. Try again.' : 'Nothing matched — nothing deleted')
     }
   }, [debounced, filters, setToast])
 
