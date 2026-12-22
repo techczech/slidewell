@@ -18,40 +18,58 @@
   * { box-sizing: border-box; }
   body {
     margin: 0; color: var(--ink); background: var(--bg);
-    font: 16px/1.6 -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+    font: 1.125rem/1.6 -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
     -webkit-font-smoothing: antialiased;
   }
   .wrap { max-width: 980px; margin: 0 auto; padding: 0 24px; }
   header { padding: 72px 0 36px; text-align: center; }
-  .badge { display: inline-block; font-size: 13px; font-weight: 700; letter-spacing: 0.04em;
+  .badge { display: inline-block; font-size: 1.125rem; font-weight: 700; letter-spacing: 0.04em;
     text-transform: uppercase; color: var(--oxford); background: #e6eef7; padding: 5px 12px; border-radius: 999px; }
-  h1 { font-size: 48px; line-height: 1.05; margin: 18px 0 12px; letter-spacing: -0.025em; }
+  h1 { font-size: 3rem; line-height: 1.05; margin: 18px 0 12px; letter-spacing: -0.025em; }
   h1 .mark { color: var(--claret); }
-  .tagline { font-size: 21px; color: var(--muted); margin: 0 auto 28px; max-width: 34ch; }
+  .tagline { font-size: 1.3125rem; color: var(--muted); margin: 0 auto 28px; max-width: 34ch; }
   .btns { display: flex; flex-wrap: wrap; gap: 12px; justify-content: center; }
   .btn { display: inline-block; padding: 12px 22px; border-radius: 10px; font-weight: 600;
     text-decoration: none; border: 1px solid var(--line); }
   .btn.primary { background: var(--oxford); color: #fff; border-color: var(--oxford); }
   .btn.ghost { background: var(--card); color: var(--ink); }
-  .note { color: var(--muted); font-size: 14px; margin-top: 14px; }
+  .note { color: var(--muted); font-size: 1.125rem; margin-top: 14px; }
   .shot { margin: 40px auto 0; max-width: 880px; }
   .shot img { width: 100%; height: auto; border: 1px solid var(--line); border-radius: 12px;
     box-shadow: 0 24px 60px -24px rgba(11,58,107,0.4); background: var(--card); }
-  .shot figcaption { color: var(--muted); font-size: 13px; text-align: center; margin-top: 10px; }
+  .shot figcaption { color: var(--muted); font-size: 1.125rem; text-align: center; margin-top: 10px; }
   section { padding: 44px 0; border-top: 1px solid var(--line); }
-  h2 { font-size: 26px; letter-spacing: -0.01em; margin: 0 0 22px; }
-  .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 22px; }
-  .card h3 { margin: 0 0 6px; font-size: 16px; }
-  .card p { margin: 0; color: var(--muted); font-size: 15px; }
+  h2 { font-size: 1.625rem; letter-spacing: -0.01em; margin: 0 0 22px; }
+  .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 220px), 1fr)); gap: 22px; }
+  .card h3 { margin: 0 0 6px; font-size: 1.125rem; }
+  .card p { margin: 0; color: var(--muted); font-size: 1.125rem; }
   code { background: #efe7d7; padding: 1px 5px; border-radius: 4px; font-size: 0.9em; }
   kbd { background: var(--card); border: 1px solid var(--line); border-bottom-width: 2px; border-radius: 6px;
-    padding: 1px 7px; font: 13px ui-monospace, monospace; color: var(--ink); }
+    padding: 1px 7px; font: 1.125rem ui-monospace, monospace; color: var(--ink); }
   .keys { display: flex; flex-wrap: wrap; gap: 10px 18px; }
-  .keys div { color: var(--muted); font-size: 15px; }
+  .keys div { color: var(--muted); font-size: 1.125rem; }
   .callout { background: #fbf3df; border: 1px solid #e9d9a8; border-radius: 10px; padding: 14px 18px;
-    font-size: 14px; color: #6b5310; }
-  footer { padding: 40px 0 80px; color: var(--muted); font-size: 14px; border-top: 1px solid var(--line); text-align: center; }
+    font-size: 1.125rem; color: #6b5310; }
+  footer { padding: 40px 0 80px; color: var(--muted); font-size: 1.125rem; border-top: 1px solid var(--line); text-align: center; }
   a { color: var(--oxford); }
+
+  /* Repairs 2026-12-20: reading measure, focus, skip link, forced colours, motion */
+  html { scroll-behavior: auto; }
+  main p:not(#_), main li:not(#_), main figcaption:not(#_), footer p:not(#_) { max-width: 56ch; }
+  code, kbd, samp, pre { font-size: 1em; }
+  .skip-link { position: absolute; left: 8px; top: -80px; background: #fff; color: #000; padding: 10px 16px; border: 2px solid #000; border-radius: 8px; z-index: 100; }
+  .skip-link:focus { top: 8px; }
+  a:focus-visible, button:focus-visible, summary:focus-visible, input:focus-visible { outline: 3px solid #1a5fb4; outline-offset: 3px; }
+  @media (forced-colors: active) { .btn, .badge, .card, code, summary { border: 1px solid CanvasText; } a:focus-visible { outline-color: Highlight; } }
+
+  body { overflow-wrap: anywhere; }
+  button { font: inherit; overflow-wrap: anywhere; max-width: 100%; }
+  .skip-link:not(:focus), .skip:not(:focus) { transform: translateY(-100%); }
+  .skip-link, .skip { max-width: calc(100% - 24px); }
+
+  main p, main figcaption, footer p { margin-inline: auto; }
+  .btn, .badge, .brand, kbd { max-width: 100%; white-space: normal; }
+  pre { white-space: pre-wrap; overflow-wrap: anywhere; }
 </style>
 <meta name="citation_title" content="SlideWell — your slides &amp; images in one place">
 <meta name="citation_author" content="Lukeš, Dominik">
@@ -67,6 +85,7 @@
 <meta property="og:url" content="https://techczech.github.io/slidewell/">
 </head>
 <body>
+<a class="skip-link" href="#main">Skip to the content</a>
 <div class="wrap">
 
   <header>
@@ -84,6 +103,7 @@
       <figcaption>Search slide text and OCR across your whole archive — browse by slide, image, or presentation.</figcaption>
     </figure>
   </header>
+<main id="main">
 
   <section>
     <h2>One well for slides and images</h2>
@@ -139,7 +159,8 @@
     </div>
   </section>
 
-  <footer>
+  </main>
+<footer>
     <p>Made by <a href="https://dominiklukes.net">Dominik Lukeš</a> with Claude Code.
        Companion to <a href="https://talkweaver.app">TalkWeaver</a>.</p>
     <p>Built with Electron. MIT licensed ·
