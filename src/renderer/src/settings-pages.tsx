@@ -10,6 +10,7 @@ import { PictureSearchSettings } from './PictureSearch'
 import { SorterServiceSettings } from './SorterServiceSettings'
 import { BacklogImportSettings } from './BacklogImport'
 import { CaptureFolderActions, useCaptureFolders } from './CaptureFolderNotice'
+import { othersDeletionProblem } from './OthersLibrary'
 
 function CaptureSources(): JSX.Element {
   const sources = useCaptureFolders() ?? []
@@ -47,6 +48,7 @@ function SyncAndLibraries(): JSX.Element {
   const [storage, setStorage] = useState<{ archive: 'local' | 'r2'; others: 'local' | 'r2'; well: 'local' | 'r2' } | null>(null)
   const [hasCreds, setHasCreds] = useState(false)
   const [status, setStatus] = useState('')
+  const [clearStatus, setClearStatus] = useState('')
   const load = useCallback(async () => {
     setStorage(await window.sw.settings.getStorage())
     setHasCreds((await window.sw.settings.getR2()).hasCreds)
@@ -63,8 +65,10 @@ function SyncAndLibraries(): JSX.Element {
     setStatus(r.ok ? `${store}: ${r.uploaded ?? 0} uploaded, ${r.skipped ?? 0} already there` : `${store}: ${r.error ?? `${r.failed ?? 0} failed`}`)
   }
   const purge = async (): Promise<void> => {
+    setClearStatus('')
     const r = await window.sw.settings.clearOthersLibrary()
-    if (r.ok) setStatus('The Others’ Library is empty.')
+    if (r.ok) setClearStatus('The Others’ Library is empty.')
+    else if (!r.cancelled) setClearStatus(othersDeletionProblem(r) ?? 'SlideWell couldn’t check the library folder. Nothing deleted.')
   }
   return (
     <div className="sw-page">
@@ -86,6 +90,7 @@ function SyncAndLibraries(): JSX.Element {
         <div className="grow">
           <div>Empty the Others’ Library</div>
           <div className="sub">Deletes everything imported into the Others’ Library. Your own archive is never touched.</div>
+          <div role="status">{clearStatus}</div>
         </div>
         <button className="copyref" onClick={() => void purge()}>Clear library…</button>
       </div>
