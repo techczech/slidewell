@@ -5,7 +5,7 @@ export function othersDeletionProblem({ reason, changed }: OthersDeletionResult)
   if (reason === 'reindex') return 'SlideWell is rebuilding Others’ Library. Nothing deleted. Try again when it finishes.'
   if (reason === 'unchecked') return 'SlideWell couldn’t check the presentations in Others’ Library. Nothing deleted.'
   if (reason === 'engine') return 'Nothing deleted. Reconnect your archive to rebuild the search index and try again.'
-  if (reason === 'incomplete') return 'SlideWell couldn’t finish deleting files. Search results may be out of date.'
+  if (reason === 'incomplete') return 'SlideWell couldn’t finish deleting files. Some files may remain in Others’ Library.'
   if (changed) return 'Others’ Library changed. Nothing deleted. Try again.'
 }
 

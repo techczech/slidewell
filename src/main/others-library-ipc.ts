@@ -61,6 +61,10 @@ function checkActivity(version?: number) {
   return { ok: true, version: current.version } as const
 }
 
+function hasDeckFolders(extracted: string, excluding?: ReadonlySet<string>): boolean {
+  return readdirSync(extracted, { withFileTypes: true }).some(entry => entry.isDirectory() && !excluding?.has(entry.name))
+}
+
 export function install(deps: Dependencies): void {
   const { appHandle, dialog, archiveRoot, archiveAvailable, othersArchiveRootResolved, othersArchiveAvailable, readConfig, writeConfig, cacheDir, python, sendConvertLine } = deps
   function checkedDeletionRoot(root: string) {
@@ -166,6 +170,16 @@ export function install(deps: Dependencies): void {
     const extracted = join(approved.path, 'extracted')
     const asked = decksOnDisk(extracted, idList)
     if (asked === undefined) return { ok: false, deleted: 0, reason: 'unchecked' }
+    // Without the engine, wiping the registry would hide every surviving deck from search.
+    const checkEngine = () => {
+      try {
+        if (!archiveAvailable() && hasDeckFolders(extracted, ids)) return { ok: false, deleted: 0, reason: 'engine' }
+      } catch {
+        return { ok: false, deleted: 0, reason: 'unchecked' }
+      }
+    }
+    const unavailable = checkEngine()
+    if (unavailable) return unavailable
     const res = await dialog.showMessageBox({
       type: 'warning',
       buttons: ['Cancel', `Delete ${idList.length}`],
@@ -181,27 +195,26 @@ export function install(deps: Dependencies): void {
     if (!deletionStillApproved(approved) || decksOnDisk(extracted, idList) !== asked) {
       return { ok: false, deleted: 0, changed: true }
     }
-    // Without the engine, wiping the registry would hide every surviving deck from search.
-    // Check the directory itself because the shortlist is filtered.
-    try {
-      if (!archiveAvailable() && readdirSync(extracted).some((name) => !ids.has(name))) {
-        return { ok: false, deleted: 0, reason: 'engine' }
+    const unavailableNow = checkEngine()
+    if (unavailableNow) return unavailableNow
+
+    // A failed removal may already have deleted the manifest. Finish the approved list
+    // and rebuild now, since a retry may no longer find that deck.
+    let incomplete = false
+    const remove = (path: string) => {
+      try {
+        rmSync(path, { recursive: true, force: true })
+      } catch {
+        incomplete = true
       }
-    } catch {
-      return { ok: false, deleted: 0, reason: 'unchecked' }
     }
-    try {
-      for (const id of idList) rmSync(join(extracted, id), { recursive: true, force: true })
-      rmSync(join(approved.path, 'registry'), { recursive: true, force: true })
-      rmSync(join(approved.path, 'media-store'), { recursive: true, force: true })
-    } catch {
-      return { ok: false, reason: 'incomplete' }
-    } finally {
-      invalidateDeckMeta(cacheDir())
-    }
+    for (const id of idList) remove(join(extracted, id))
+    remove(join(approved.path, 'registry'))
+    remove(join(approved.path, 'media-store'))
+    invalidateDeckMeta(cacheDir())
     let indexed = false
     try {
-      if (readdirSync(extracted).length === 0) indexed = true
+      if (!hasDeckFolders(extracted)) indexed = true
       else if (archiveAvailable()) {
         const rebuild = await runIngest({ engineRoot: archiveRoot(), dataRoot: approved.path, python: python(), mode: 'reindex' }, sendConvertLine)
         indexed = rebuild.ok
@@ -214,9 +227,10 @@ export function install(deps: Dependencies): void {
         type: 'warning',
         buttons: ['OK'],
         message: 'SlideWell couldn’t rebuild the search index for Others’ Library.',
-        detail: 'The selected presentations were deleted. Search may miss the remaining ones. The next successful import into Others’ Library will rebuild the index.'
+        detail: 'Search may miss presentations. The next successful import into Others’ Library will rebuild the index.'
       })
     }
+    if (incomplete) return { ok: false, reason: 'incomplete' }
     return { ok: true, deleted: idList.length }
   })
 }

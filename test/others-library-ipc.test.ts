@@ -1,6 +1,6 @@
-import { existsSync, mkdtempSync, mkdirSync, readFileSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdtempSync, mkdirSync, readFileSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'fs'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { basename, join } from 'node:path'
 import type { IpcMainInvokeEvent } from 'electron'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { archiveResults, listDecks } from '../src/main/archive'
@@ -15,9 +15,24 @@ vi.mock('../src/main/archive', () => ({
   searchImages: vi.fn(async () => [])
 }))
 vi.mock('../src/main/deckmeta', () => ({ invalidateDeckMeta: vi.fn() }))
+vi.mock('fs', async (loadOriginal) => {
+  const fs = await loadOriginal<typeof import('fs')>()
+  return { ...fs, rmSync: vi.fn(fs.rmSync) }
+})
+
+async function failRemovalOnce(name: string, beforeFailure?: () => void) {
+  const fs = await vi.importActual<typeof import('fs')>('fs')
+  vi.mocked(rmSync).mockImplementation((path, options) => {
+    if (basename(String(path)) !== name) return fs.rmSync(path, options)
+    vi.mocked(rmSync).mockRestore()
+    beforeFailure?.()
+    throw new Error('simulated removal failure')
+  })
+}
 
 const scratch: string[] = []
 afterEach(() => {
+  vi.mocked(rmSync).mockRestore()
   for (const dir of scratch.splice(0)) rmSync(dir, { recursive: true, force: true })
   vi.clearAllMocks()
 })
@@ -45,7 +60,7 @@ function fixture(overlap = false, onRebuild?: (line: string) => void) {
     archiveRoot: () => currentPersonal,
     archiveAvailable,
     othersArchiveRootResolved: () => others,
-    othersArchiveAvailable: () => true,
+    othersArchiveAvailable: () => existsSync(join(others, 'registry')),
     readConfig: () => ({}),
     writeConfig: vi.fn(),
     cacheDir: () => root,
@@ -131,18 +146,67 @@ it("clears a stable Others' Library and its cached index even without the engine
   expect(invalidateDeckMeta).toHaveBeenCalledWith(root)
 })
 
-it('keeps both decks and their index if the engine goes offline during confirmation of a partial delete', async () => {
+it.each(['extracted', 'registry', 'media-store'])('Clear recovers on retry after a failure removing %s', async (folder) => {
+  const { others, marker, archiveAvailable, invoke } = fixture()
+  archiveAvailable.mockReturnValue(false)
+  mkdirSync(join(others, 'media-store'))
+  await failRemovalOnce(folder)
+  await expect(invoke('settings:clear-others-library')).resolves.toEqual({ ok: false, reason: 'incomplete' })
+  await expect(invoke('settings:clear-others-library')).resolves.toEqual({ ok: true })
+  for (const sub of ['extracted', 'registry', 'media-store']) expect(existsSync(join(others, sub))).toBe(false)
+  expect(readFileSync(marker, 'utf8')).toBe('unchanged')
+})
+
+it.each(['matching', 'media-store'])('rebuilds after failing to remove %s and retries against surviving manifests', async (folder) => {
+  const onLine = vi.fn()
+  const { others, matching, kept, showMessageBox, invoke } = fixture(false, onLine)
+  const extracted = join(others, 'extracted')
+  const media = join(others, 'media-store')
+  const registry = join(others, 'registry')
+  mkdirSync(media)
+  writeFileSync(join(registry, 'old-index'), 'stale')
+  const targets = ['first', 'matching', 'last']
+  for (const id of [...targets, 'kept']) {
+    mkdirSync(join(extracted, id), { recursive: true })
+    writeFileSync(join(extracted, id, 'presentation.json'), '{}')
+  }
+  // Repeat the same filter. A deck with no manifest no longer appears in the list.
+  vi.mocked(listDecks).mockImplementation(async () => targets
+    .filter(id => existsSync(join(extracted, id, 'presentation.json')))
+    .map(id => ({ id })) as Awaited<ReturnType<typeof listDecks>>)
+  await failRemovalOnce(folder, () => {
+    if (folder === 'matching') rmSync(join(matching, 'presentation.json'))
+  })
+
+  const remove = () => invoke('others:delete-matching', '', { deck: 'target' })
+  await expect(remove()).resolves.toEqual({ ok: false, reason: 'incomplete' })
+  expect(onLine).toHaveBeenCalledWith(expect.stringContaining('Rebuild slide & image index'))
+  expect(onLine).toHaveBeenCalledWith(expect.stringContaining('✓ done'))
+  expect(existsSync(join(registry, 'old-index'))).toBe(false)
+  expect(existsSync(registry)).toBe(true)
+  expect(existsSync(media)).toBe(folder === 'media-store')
+  expect(existsSync(matching)).toBe(folder === 'matching')
+  for (const id of ['first', 'last']) expect(existsSync(join(extracted, id))).toBe(false)
+  expect(existsSync(join(kept, 'presentation.json'))).toBe(true)
+  await expect(remove()).resolves.toEqual({ ok: false, deleted: 0 })
+  expect(listDecks).toHaveBeenCalledTimes(2)
+  expect(showMessageBox).toHaveBeenCalledTimes(1)
+})
+
+it.each(['before', 'during'])('keeps both decks and their index if the engine goes offline %s confirmation', async (when) => {
   const { others, matching, kept, archiveAvailable, showMessageBox, invoke } = fixture()
   vi.mocked(listDecks).mockResolvedValue([{ id: 'matching' }] as Awaited<ReturnType<typeof listDecks>>)
   const index = join(others, 'registry', 'slides.db')
   writeFileSync(index, 'original index')
   mkdirSync(join(others, 'media-store'))
-  showMessageBox.mockImplementationOnce(async () => {
+  if (when === 'before') archiveAvailable.mockReturnValue(false)
+  else showMessageBox.mockImplementationOnce(async () => {
     archiveAvailable.mockReturnValue(false)
     return { response: 1, checkboxChecked: false }
   })
 
   await expect(invoke('others:delete-matching', '', {})).resolves.toEqual({ ok: false, deleted: 0, reason: 'engine' })
+  expect(showMessageBox).toHaveBeenCalledTimes(when === 'before' ? 0 : 1)
   expect(existsSync(matching)).toBe(true)
   expect(existsSync(kept)).toBe(true)
   expect(readFileSync(index, 'utf8')).toBe('original index')
@@ -150,12 +214,14 @@ it('keeps both decks and their index if the engine goes offline during confirmat
   expect(invalidateDeckMeta).not.toHaveBeenCalled()
 })
 
-it('can delete the last decks without an engine because nothing needs rebuilding', async () => {
-  const { others, matching, kept, archiveAvailable, invoke } = fixture()
-  archiveAvailable.mockReturnValue(false)
+it.each([false, true])('ignores stray files when deleting the last decks (engine available: %s)', async (available) => {
+  const { others, matching, kept, archiveAvailable, showMessageBox, invoke } = fixture()
+  archiveAvailable.mockReturnValue(available)
+  writeFileSync(join(others, 'extracted', '.DS_Store'), 'unrelated')
   vi.mocked(listDecks).mockResolvedValue([{ id: 'matching' }, { id: 'kept' }] as Awaited<ReturnType<typeof listDecks>>)
   await expect(invoke('others:delete-matching', '', {})).resolves.toEqual({ ok: true, deleted: 2 })
   for (const path of [matching, kept, join(others, 'registry')]) expect(existsSync(path)).toBe(false)
+  expect(showMessageBox).toHaveBeenCalledTimes(1)
 })
 
 it.each(['running', 'finished'])('refuses Clear if an import started during confirmation (%s)', async (state) => {
