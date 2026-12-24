@@ -248,17 +248,21 @@ searchForm.addEventListener('submit', async (event) => {
     status.textContent = items.length ? `${items.length} shown` : 'No matches in the available library.'
   } catch (error) {
     if (signal.aborted) return
-    status.textContent = error.message
-    if (!(error instanceof HostUnavailable)) return
+    if (!(error instanceof HostUnavailable)) {
+      status.textContent = error.message
+      return
+    }
     showOffline(error)
-    if (chosenMode !== 'words') {
+    let cached
+    if (chosenMode === 'words') {
+      const expected = libraryId ?? await lastLibrary().catch(() => undefined)
+      if (expected && !signal.aborted) cached = await localWords(expected, q).catch(() => undefined)
+    }
+    if (signal.aborted) return
+    if (!cached) {
       status.textContent = 'Connect to search the full library.'
       return
     }
-    const expected = libraryId ?? await lastLibrary().catch(() => undefined)
-    if (!expected || signal.aborted) return
-    const cached = await localWords(expected, q).catch(() => undefined)
-    if (!cached || signal.aborted) return
     render(results, cached.map(({ item }) => ({ ...item, reason: 'Words' })), signal, cached)
     status.textContent = cached.length
       ? cached.length + ' shown from the cached subset. Connect to search the full library.'
