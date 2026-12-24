@@ -80,8 +80,18 @@ test.skipIf(process.env.SLIDEWELL_FINDER_DOM !== '1')('Air finder browser journe
       await search('asteroid')
       await page.getByText('No matches in the available library.').waitFor()
       await page.context().setOffline(true)
+      // Capture the status before IndexedDB can replace it with cached results.
+      const searchStatuses = await page.evaluateHandle(() => {
+        const status = document.querySelector('#status')!
+        const messages: string[] = []
+        new MutationObserver(() => messages.push(status.textContent!)).observe(status, { childList: true })
+        return messages
+      })
       await search('lantern')
-      await page.getByText('The host is offline or the connection was lost.', { exact: false }).waitFor()
+      await page.getByText(/shown from the cached subset/).waitFor()
+      const offline = 'The host is offline or the connection was lost.'
+      expect(await searchStatuses.jsonValue()).not.toContainEqual(expect.stringContaining(offline))
+      await page.getByText(offline).waitFor()
       expect(errors).toEqual([])
     } finally {
       await browser.close()
@@ -568,7 +578,7 @@ test.skipIf(process.env.SLIDEWELL_FINDER_DOM !== '1')('a malformed stored row le
 }, 60_000)
 
 test.skipIf(process.env.SLIDEWELL_FINDER_DOM !== '1').each(['missing', 'throwing'])(
-  'live Words works with %s IndexedDB', async (availability) => {
+  'Words searches live and reports disconnection once with %s IndexedDB', async (availability) => {
     const host = await fixtureService()
     try {
       const browser = await chromium.launch({ headless: true })
@@ -583,6 +593,10 @@ test.skipIf(process.env.SLIDEWELL_FINDER_DOM !== '1').each(['missing', 'throwing
         await page.getByRole('button', { name: 'Search', exact: true }).click()
         await page.getByRole('button', { name: /Lantern survey 1.1/ }).waitFor({ timeout: 3000 })
         expect(await page.locator('#results time').count()).toBe(0)
+        await page.context().setOffline(true)
+        await page.getByRole('button', { name: 'Search', exact: true }).click()
+        await page.getByText('The host is offline or the connection was lost.').waitFor()
+        await page.getByText('Connect to search the full library.', { exact: true }).waitFor()
       } finally {
         await browser.close()
       }
