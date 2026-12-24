@@ -1,4 +1,13 @@
-import type { SearchFilters } from '../../preload'
+import type { OthersDeletionResult, SearchFilters } from '../../preload'
+
+export function othersDeletionProblem({ reason, changed }: OthersDeletionResult): string | undefined {
+  if (reason === 'import') return 'An import into Others’ Library is running. Nothing deleted. Try again when it finishes.'
+  if (reason === 'reindex') return 'SlideWell is rebuilding Others’ Library. Nothing deleted. Try again when it finishes.'
+  if (reason === 'unchecked') return 'SlideWell couldn’t check the presentations in Others’ Library. Nothing deleted.'
+  if (reason === 'engine') return 'Nothing deleted. Reconnect your archive to rebuild the search index and try again.'
+  if (reason === 'incomplete') return 'SlideWell couldn’t finish deleting files. Some may remain in Others’ Library, and search may still show them. Emptying the library in Settings removes both.'
+  if (changed) return 'Others’ Library changed. Nothing deleted. Try again.'
+}
 
 interface LibraryFilterProps {
   filters: SearchFilters

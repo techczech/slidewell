@@ -78,6 +78,14 @@ export type SlideClusterResult = {
   /** Set when the cluster was merged by appearance ("N versions"): every pair is at least this alike. */
   lookAlike?: 'same-picture' | 'same-thing'
 }
+export type OthersDeletionResult = {
+  ok: boolean
+  deleted?: number
+  cancelled?: boolean
+  changed?: boolean
+  reason?: 'import' | 'reindex' | 'unchecked' | 'engine' | 'incomplete'
+}
+
 export type SearchFilters = {
   owner: 'mine' | 'all' | 'others' | 'unknown'
   era: string // 'all' | 'recent' | 'mid' | 'early' | a year like '2024'
@@ -719,7 +727,7 @@ const api = {
     // Delete every Others' Library deck matching the current query + filters, then rebuild its
     // index (ADR-0031). No filter → deletes the whole Others' Library. Never touches your archive.
     // changed: the library or a matching deck changed while the dialog was open, so nothing was deleted.
-    deleteOthersMatching: (query: string, filters: SearchFilters): Promise<{ ok: boolean; deleted?: number; cancelled?: boolean; changed?: boolean; reason?: 'import' | 'reindex' | 'unchecked' }> =>
+    deleteOthersMatching: (query: string, filters: SearchFilters): Promise<OthersDeletionResult> =>
       ipcRenderer.invoke('others:delete-matching', query, filters)
   },
   settings: {
@@ -764,7 +772,7 @@ const api = {
     setOwnerNames: (names: string[]): Promise<{ names: string[]; isDefault: boolean }> => ipcRenderer.invoke('settings:set-owner-names', names),
     // Others' Library (Scenario A): pick its separate store folder, or purge it wholesale.
     chooseOthersFolder: (): Promise<string | null> => ipcRenderer.invoke('settings:choose-others-folder'),
-    clearOthersLibrary: (): Promise<{ ok: boolean; cancelled?: boolean }> => ipcRenderer.invoke('settings:clear-others-library'),
+    clearOthersLibrary: (): Promise<OthersDeletionResult> => ipcRenderer.invoke('settings:clear-others-library'),
     // R2 cloud backend (spec 2026-06-24): read non-secret config + whether creds are saved; save
     // config/creds (secret is write-only — never returned); test the connection.
     getR2: (): Promise<{ accountId: string; endpoint: string; bucket: string; prefix: string; hasCreds: boolean }> => ipcRenderer.invoke('settings:get-r2'),

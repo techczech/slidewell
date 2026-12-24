@@ -6,7 +6,7 @@ import { usePictureStatus } from './PictureSearch'
 import { RELATED_SHOWN, relatedFold } from './match-fold'
 import { Card, DeckCardView } from './SearchCards'
 import { ClusterModal, CommandPalette, ContextMenu, DeckSidebar, DetailsModal, Lightbox, SlideInspector, type ActionId } from './SearchDetails'
-import { DeleteOthersMatchingButton, LibraryFilter } from './OthersLibrary'
+import { DeleteOthersMatchingButton, LibraryFilter, othersDeletionProblem } from './OthersLibrary'
 import type { TriageTab } from './TriagePanel'
 
 type SortKey = 'best' | 'date-desc' | 'date-asc' | 'title'
@@ -328,14 +328,9 @@ export function useSearchView({
     if (r.ok) {
       setToast(`Deleted ${r.deleted ?? 0} presentation${r.deleted === 1 ? '' : 's'} from Others' Library`)
       setRefreshKey((k) => k + 1)
-    } else if (r.reason === 'import') {
-      setToast('An import into Others’ Library is running. Nothing deleted. Try again when it finishes.')
-    } else if (r.reason === 'reindex') {
-      setToast('SlideWell is rebuilding Others’ Library. Nothing deleted. Try again when it finishes.')
-    } else if (r.reason === 'unchecked') {
-      setToast('SlideWell couldn’t check the presentations in Others’ Library. Nothing deleted.')
     } else if (!r.cancelled) {
-      setToast(r.changed ? 'Others’ Library changed. Nothing deleted. Try again.' : 'Nothing matched — nothing deleted')
+      setToast(othersDeletionProblem(r) ?? 'Nothing matched — nothing deleted')
+      if (r.reason === 'incomplete') setRefreshKey((k) => k + 1)
     }
   }, [debounced, filters, setToast])
 

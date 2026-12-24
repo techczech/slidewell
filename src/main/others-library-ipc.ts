@@ -53,6 +53,18 @@ function decksOnDisk(extracted: string, ids: string[]): string | undefined {
   }
 }
 
+// Even a pipeline that finished while a confirmation was open invalidates that approval.
+function checkActivity(version?: number) {
+  const current = othersLibraryActivity()
+  if (current.busy) return { ok: false, deleted: 0, reason: current.busy } as const
+  if (version !== undefined && current.version !== version) return { ok: false, deleted: 0, changed: true } as const
+  return { ok: true, version: current.version } as const
+}
+
+function hasDeckFolders(extracted: string, excluding?: ReadonlySet<string>): boolean {
+  return readdirSync(extracted, { withFileTypes: true }).some(entry => entry.isDirectory() && !excluding?.has(entry.name))
+}
+
 export function install(deps: Dependencies): void {
   const { appHandle, dialog, archiveRoot, archiveAvailable, othersArchiveRootResolved, othersArchiveAvailable, readConfig, writeConfig, cacheDir, python, sendConvertLine } = deps
   function checkedDeletionRoot(root: string) {
@@ -87,6 +99,8 @@ export function install(deps: Dependencies): void {
   })
   // Purge the whole Others' Library (its built store only) — never touches the personal archive.
   appHandle('settings:clear-others-library', async () => {
+    const initial = checkActivity()
+    if (!initial.ok) return initial
     const root = othersArchiveRootResolved()
     const approved = checkedDeletionRoot(root)
     if (!approved) return { ok: false }
@@ -99,9 +113,17 @@ export function install(deps: Dependencies): void {
       detail: `Deletes everything imported into ${root}. Your own archive is untouched.`
     })
     if (res.response !== 1) return { ok: false, cancelled: true }
-    if (!deletionStillApproved(approved)) return { ok: false }
-    for (const sub of ['extracted', 'registry', 'media-store']) {
-      try { rmSync(join(approved.path, sub), { recursive: true, force: true }) } catch { /* best-effort */ }
+    const confirmed = checkActivity(initial.version)
+    if (!confirmed.ok) return confirmed
+    if (!deletionStillApproved(approved)) return { ok: false, changed: true }
+    try {
+      for (const sub of ['extracted', 'registry', 'media-store']) {
+        rmSync(join(approved.path, sub), { recursive: true, force: true })
+      }
+    } catch {
+      return { ok: false, reason: 'incomplete' }
+    } finally {
+      invalidateDeckMeta(cacheDir())
     }
     return { ok: true }
   })
@@ -110,8 +132,8 @@ export function install(deps: Dependencies): void {
   // filters, then rebuild the index from what remains. No filter → deletes the whole library.
   // Scoped to the Others' Library only — never the personal archive.
   appHandle('others:delete-matching', async (_e, query: string, filters: SearchFilters) => {
-    const initial = othersLibraryActivity()
-    if (initial.busy) return { ok: false, deleted: 0, reason: initial.busy }
+    const initial = checkActivity()
+    if (!initial.ok) return initial
     const root = othersArchiveRootResolved()
     const approved = checkedDeletionRoot(root)
     if (!approved || !othersArchiveAvailable()) return { ok: false, deleted: 0, reason: 'unchecked' }
@@ -141,14 +163,23 @@ export function install(deps: Dependencies): void {
       }
       for (const id of [...ids]) if (!hit.has(id)) ids.delete(id)
     }
-    const listed = othersLibraryActivity()
-    if (listed.busy) return { ok: false, deleted: 0, reason: listed.busy }
-    if (listed.version !== initial.version) return { ok: false, deleted: 0, changed: true }
+    const listed = checkActivity(initial.version)
+    if (!listed.ok) return listed
     const idList = [...ids].filter(Boolean)
     if (idList.length === 0 || idList.some((id) => id === '.' || id === '..' || basename(id) !== id)) return { ok: false, deleted: 0 }
     const extracted = join(approved.path, 'extracted')
     const asked = decksOnDisk(extracted, idList)
     if (asked === undefined) return { ok: false, deleted: 0, reason: 'unchecked' }
+    // Without the engine, wiping the registry would hide every surviving deck from search.
+    const checkEngine = () => {
+      try {
+        if (!archiveAvailable() && hasDeckFolders(extracted, ids)) return { ok: false, deleted: 0, reason: 'engine' }
+      } catch {
+        return { ok: false, deleted: 0, reason: 'unchecked' }
+      }
+    }
+    const unavailable = checkEngine()
+    if (unavailable) return unavailable
     const res = await dialog.showMessageBox({
       type: 'warning',
       buttons: ['Cancel', `Delete ${idList.length}`],
@@ -159,39 +190,47 @@ export function install(deps: Dependencies): void {
     })
     if (res.response !== 1) return { ok: false, cancelled: true }
     // Anything different from what was asked about (an import or a sync got there first) → delete nothing.
-    const confirmed = othersLibraryActivity()
-    if (confirmed.busy) return { ok: false, deleted: 0, reason: confirmed.busy }
-    if (confirmed.version !== initial.version || !deletionStillApproved(approved) || decksOnDisk(extracted, idList) !== asked) {
+    const confirmed = checkActivity(initial.version)
+    if (!confirmed.ok) return confirmed
+    if (!deletionStillApproved(approved) || decksOnDisk(extracted, idList) !== asked) {
       return { ok: false, deleted: 0, changed: true }
     }
-    for (const id of idList) {
+    const unavailableNow = checkEngine()
+    if (unavailableNow) return unavailableNow
+
+    // A failed removal may already have deleted the manifest. Finish the approved list
+    // and rebuild now, since a retry may no longer find that deck.
+    let incomplete = false
+    const remove = (path: string) => {
       try {
-        rmSync(join(extracted, id), { recursive: true, force: true })
+        rmSync(path, { recursive: true, force: true })
       } catch {
-        /* best-effort */
+        incomplete = true
       }
     }
-    // Rebuild the index from what's left (registry/media-store are derived, so wipe + reindex).
+    for (const id of idList) remove(join(extracted, id))
+    remove(join(approved.path, 'registry'))
+    remove(join(approved.path, 'media-store'))
+    invalidateDeckMeta(cacheDir())
+    let indexed = false
     try {
-      rmSync(join(approved.path, 'registry'), { recursive: true, force: true })
+      if (!hasDeckFolders(extracted)) indexed = true
+      else if (archiveAvailable()) {
+        const rebuild = await runIngest({ engineRoot: archiveRoot(), dataRoot: approved.path, python: python(), mode: 'reindex' }, sendConvertLine)
+        indexed = rebuild.ok
+      }
     } catch {
-      /* */
+      // Deletion already happened. Report a failed rebuild separately from the deletion.
     }
-    try {
-      rmSync(join(approved.path, 'media-store'), { recursive: true, force: true })
-    } catch {
-      /* */
+    if (!indexed) {
+      await dialog.showMessageBox({
+        type: 'warning',
+        buttons: ['OK'],
+        message: 'SlideWell couldn’t rebuild the search index for Others’ Library.',
+        detail: 'Search may miss presentations. The next successful import into Others’ Library will rebuild the index.'
+      })
     }
-    let remaining = 0
-    try {
-      remaining = readdirSync(join(approved.path, 'extracted')).length
-    } catch {
-      remaining = 0
-    }
-    if (remaining > 0 && archiveAvailable()) {
-      await runIngest({ engineRoot: archiveRoot(), dataRoot: approved.path, python: python(), mode: 'reindex' }, sendConvertLine)
-    }
-    invalidateDeckMeta(cacheDir()) // the deck set changed; drop the cached index so search reflects it
+    if (incomplete) return { ok: false, reason: 'incomplete' }
     return { ok: true, deleted: idList.length }
   })
 }
