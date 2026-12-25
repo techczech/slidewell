@@ -7,8 +7,12 @@
  */
 import { BrowserWindow, ipcMain, net, protocol } from 'electron'
 import { existsSync } from 'node:fs'
-import { dirname, join } from 'node:path'
+import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
+// ONNX Runtime Web ships as these three files only: the WebGPU build and the one runtime it names.
+import ORT_JS from '../../../node_modules/onnxruntime-web/dist/ort.webgpu.min.js?asset'
+import ORT_RUNTIME_JS from '../../../node_modules/onnxruntime-web/dist/ort-wasm-simd-threaded.asyncify.mjs?asset'
+import ORT_RUNTIME_WASM from '../../../node_modules/onnxruntime-web/dist/ort-wasm-simd-threaded.asyncify.wasm?asset'
 import PAGE_JS from './embedder-page.js?raw'
 import { MODEL_FILES } from './model-manifest'
 import type { EmbedHost, HostEvents, HostFactory } from './webgpu-embedder'
@@ -20,14 +24,15 @@ const CSP = "default-src 'none'; script-src swembed: 'wasm-unsafe-eval'; connect
 const MIME: Record<string, string> = { js: 'text/javascript', mjs: 'text/javascript', wasm: 'application/wasm', html: 'text/html' }
 const MODEL_PATHS = new Set(MODEL_FILES.filter((f) => f.path.startsWith('onnx/')).map((f) => f.path))
 
-/** Folder of onnxruntime-web's browser build (resolved through the package's exported wasm file). */
-function ortDistDir(): string {
-  return dirname(require.resolve('onnxruntime-web/ort-wasm-simd-threaded.jsep.wasm'))
-}
+/** ONNX Runtime Web's files by the name the page asks for; the build copies them into out/main. */
+const ORT_FILES = new Map([
+  ['ort.webgpu.min.js', ORT_JS],
+  ['ort-wasm-simd-threaded.asyncify.mjs', ORT_RUNTIME_JS],
+  ['ort-wasm-simd-threaded.asyncify.wasm', ORT_RUNTIME_WASM]
+])
 
 /** Serve the hidden page, ONNX Runtime Web and the model's ONNX files. Call once, after app ready. */
 export function registerEmbedProtocol(modelDir: () => string): void {
-  const dist = ortDistDir()
   protocol.handle(EMBED_SCHEME, async (request) => {
     const url = new URL(request.url)
     const name = decodeURIComponent(url.pathname.replace(/^\/+/, ''))
@@ -35,9 +40,8 @@ export function registerEmbedProtocol(modelDir: () => string): void {
     if (url.host !== 'ort') return new Response('not found', { status: 404 })
     if (name === 'embedder.html') return new Response(PAGE, { headers: headers(MIME.html) })
     if (name === 'embedder-page.js') return new Response(PAGE_JS, { headers: headers(MIME.js) })
-    let file: string | null = null
+    let file = ORT_FILES.get(name)
     if (name.startsWith('model/') && MODEL_PATHS.has(name.slice(6))) file = join(modelDir(), name.slice(6))
-    else if (/^ort[\w.-]*\.(m?js|wasm)$/.test(name)) file = join(dist, name)
     if (!file || !existsSync(file)) return new Response('not found', { status: 404 })
     const res = await net.fetch(pathToFileURL(file).toString())
     const ext = name.split('.').pop() ?? ''
